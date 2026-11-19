@@ -8,7 +8,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-readonly TM_VERSION="1.3.0"
+readonly TM_VERSION="1.4.0"
 readonly TM_PREFIX="/opt/tmedia"
 readonly TM_VENV="$TM_PREFIX/venv"
 readonly TM_PY="$TM_PREFIX/tmedia.py"
@@ -189,6 +189,9 @@ Design goals
   existing authorised Telethon session anywhere on the machine is reused.
   `--export-profile` / `--import-profile` move a login between PCs with no
   new code. Only if nothing is recoverable is a compact `>` guide shown.
+* Text-only + exact formatting (v1.4): `-t / --text` (and Main Menu `[3]`)
+  saves text posts with exact layout & formatting preserved and names the file
+  from the text's detected topic/context.
 * Deep single-account detection (v1.3): your ONE logged-in session resolves
   public posts, t.me/s/ previews, tg:// deep links, private /c/ channels
   (across cache, folders, active + archived dialogs, and forwarded copies in
@@ -229,14 +232,15 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+import unicodedata
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Sequence, Union
 from urllib.parse import parse_qs, unquote, urlparse
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 APP_NAME = "tmedia"
 
 # ---------------------------------------------------------------------------
@@ -244,7 +248,7 @@ APP_NAME = "tmedia"
 # ---------------------------------------------------------------------------
 
 try:
-    from telethon import TelegramClient, functions
+    from telethon import TelegramClient, functions, helpers
     import telethon.errors as tg_errors
     from telethon.tl import types
 
@@ -1612,6 +1616,346 @@ def media_panel(info: MediaInfo, destination: Path, link: TelegramLink) -> Panel
 
 
 # ---------------------------------------------------------------------------
+# 5b. Formatted text extraction & context-aware naming (v1.4)
+# ---------------------------------------------------------------------------
+
+
+_GENERIC_OPENERS = {
+    "hi", "hello", "hey", "hey guys", "hey everyone", "hello everyone",
+    "assalamu alaikum", "update", "important", "note", "notice", "read this",
+    "new post", "announcement",
+}
+
+
+def format_telegram_text(raw: str, entities=None) -> str:
+    """
+    Reconstruct Telegram message formatting cleanly without breaking line layout,
+    indentation, multi-byte Unicode/Bengali text or emoji UTF-16 offsets.
+    """
+    if not raw:
+        return ""
+    if not entities:
+        return raw
+
+    u16 = helpers.add_surrogate(raw)
+    n = len(u16)
+    # (utf16_pos, kind_order, tie_priority, marker)
+    # kind_order: 0=close, 1=blockquote prefix, 2=open
+    inserts = []
+
+    def clamp_nonspace(s: int, e: int):
+        s = max(0, min(n, s))
+        e = max(s, min(n, e))
+        while s < e and u16[s] in " \t\r\n":
+            s += 1
+        while e > s and u16[e - 1] in " \t\r\n":
+            e -= 1
+        while helpers.within_surrogate(u16, s):
+            s += 1
+        while helpers.within_surrogate(u16, e):
+            e -= 1
+        return s, e
+
+    inline_map = {
+        types.MessageEntityBold: "**",
+        types.MessageEntityItalic: "__",
+        types.MessageEntityStrike: "~~",
+        types.MessageEntitySpoiler: "||",
+    }
+
+    for ent in entities:
+        s = getattr(ent, "offset", 0)
+        ln = getattr(ent, "length", 0)
+        if ln <= 0:
+            continue
+        e = s + ln
+
+        if type(ent) in inline_map:
+            delim = inline_map[type(ent)]
+            ns, ne = clamp_nonspace(s, e)
+            if ne <= ns:
+                continue
+            seg_start = ns
+            pos = ns
+            while pos <= ne:
+                if pos == ne or u16[pos] == "\n":
+                    ls, le = clamp_nonspace(seg_start, pos)
+                    if le > ls:
+                        inserts.append((ls, 2, -le, delim))
+                        inserts.append((le, 0, -ls, delim))
+                    seg_start = pos + 1
+                pos += 1
+
+        elif isinstance(ent, types.MessageEntityCode):
+            ns, ne = clamp_nonspace(s, e)
+            if ne <= ns:
+                continue
+            snippet = u16[ns:ne]
+            if "\n" in snippet:
+                inserts.append((ns, 2, -ne, "```\n"))
+                inserts.append((ne, 0, -ns, "\n```"))
+            else:
+                fence = "``" if "`" in snippet else "`"
+                inserts.append((ns, 2, -ne, fence))
+                inserts.append((ne, 0, -ns, fence))
+
+        elif isinstance(ent, types.MessageEntityPre):
+            ns = max(0, min(n, s))
+            ne = max(ns, min(n, e))
+            while ne > ns and u16[ne - 1] == "\n":
+                ne -= 1
+            while helpers.within_surrogate(u16, ns):
+                ns += 1
+            while helpers.within_surrogate(u16, ne):
+                ne -= 1
+            if ne <= ns:
+                continue
+            lang = (getattr(ent, "language", None) or "").strip()
+            prefix = ("\n" if ns > 0 and u16[ns - 1] != "\n" else "") + "```{0}\n".format(lang)
+            suffix = "\n```" + ("\n" if ne < n and u16[ne] != "\n" else "")
+            inserts.append((ns, 2, -ne, prefix))
+            inserts.append((ne, 0, -ns, suffix))
+
+        elif isinstance(ent, (types.MessageEntityTextUrl, types.MessageEntityMentionName)):
+            ns, ne = clamp_nonspace(s, e)
+            if ne <= ns:
+                continue
+            url = (
+                getattr(ent, "url", None)
+                if isinstance(ent, types.MessageEntityTextUrl)
+                else "tg://user?id={0}".format(getattr(ent, "user_id", 0))
+            )
+            if url:
+                inserts.append((ns, 2, -ne, "["))
+                inserts.append((ne, 0, -ns, "]({0})".format(url)))
+
+        elif isinstance(ent, types.MessageEntityBlockquote):
+            ns = max(0, min(n, s))
+            ne = max(ns, min(n, e))
+            while helpers.within_surrogate(u16, ns):
+                ns += 1
+            while helpers.within_surrogate(u16, ne):
+                ne -= 1
+            if ne <= ns:
+                continue
+            prefix = "\n> " if ns > 0 and u16[ns - 1] != "\n" else "> "
+            inserts.append((ns, 1, -ne, prefix))
+            for pos in range(ns, ne - 1):
+                if u16[pos] == "\n":
+                    inserts.append((pos + 1, 1, -ne, "> "))
+
+    if not inserts:
+        return raw
+
+    inserts.sort(key=lambda item: (item[0], item[1], item[2]))
+    out = u16
+    for at, _kind, _prio, marker in reversed(inserts):
+        out = out[:at] + marker + out[at:]
+    return helpers.del_surrogate(out)
+
+
+def _strip_noise_symbols(text: str) -> str:
+    """Keep Unicode letters/marks/numbers + safe punctuation; remove emojis & illegal path chars."""
+    out = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "M", "N") or ch in " -_.,()&+":
+            out.append(ch)
+        elif ch in ":/\\":
+            out.append(" - ")
+        else:
+            out.append(" ")
+    cleaned = re.sub(r"\s+", " ", "".join(out)).strip(" .-_")
+    return re.sub(r"(\s*-\s*){2,}", " - ", cleaned).strip(" -")
+
+
+def _trim_phrase(text: str, max_len: int = 68) -> str:
+    text = re.sub(r"\s+", " ", text).strip(" .,-:;!?")
+    if len(text) <= max_len:
+        return text
+    cut = text[:max_len]
+    if " " in cut:
+        part = cut.rsplit(" ", 1)[0].strip(" .,-:;!?")
+        if len(part) >= 12:
+            return part
+    return cut.strip(" .,-:;!?")
+
+
+def _detect_code_context(raw: str, entities=None) -> str:
+    lang = ""
+    for ent in entities or ():
+        if isinstance(ent, types.MessageEntityPre) and getattr(ent, "language", None):
+            lang = re.sub(r"[^A-Za-z0-9_+-]+", "", ent.language.strip())
+            break
+    if not lang:
+        first_line = raw.lstrip().splitlines()[0].lower() if raw.strip() else ""
+        if raw.lstrip().startswith("#!/") and "bash" in first_line:
+            lang = "bash"
+        elif re.search(r"^\s*(?:def |class |import |from .+ import )", raw, re.M):
+            lang = "python"
+        elif re.search(r"^\s*(?:SELECT|INSERT|UPDATE|CREATE TABLE)\b", raw, re.I | re.M):
+            lang = "sql"
+        elif re.search(r"^\s*(?:function |const |let |export )", raw, re.M):
+            lang = "js"
+    sym = ""
+    m_sym = re.search(r"^\s*(?:async\s+)?(?:def|class|function)\s+([A-Za-z_][A-Za-z0-9_]*)", raw, re.M)
+    if m_sym:
+        sym = m_sym.group(1)
+    if lang and sym:
+        return "{0} {1} snippet".format(lang, sym)
+    if lang:
+        return "{0} code snippet".format(lang)
+    return ""
+
+
+def suggest_text_filename(
+    raw: str,
+    entities=None,
+    message_id: int = 1,
+    date: Optional[datetime] = None,
+    ext: str = ".txt",
+) -> str:
+    """Derive a clean, descriptive filename from the text's topic/context."""
+    ext = ext if ext.startswith(".") else "." + ext
+    lines = [ln.strip() for ln in (raw or "").splitlines()]
+    candidates = []
+
+    for ln in lines[:20]:
+        if not ln:
+            continue
+        stripped = re.sub(r"^[#>*•\-–—\d.)\s]+", "", ln).strip()
+        if not stripped:
+            continue
+        if re.fullmatch(r"(?:https?://\S+|@\w+|#\w+|\s|[|•·/\\\-_=*━─═])+?", ln):
+            continue
+        if ln.lower().startswith(("join:", "source:", "channel:", "via @", "credit:", "forwarded from")):
+            continue
+        without_tags = re.sub(r"(?:^|\s)[@#][A-Za-z0-9_]+", " ", stripped).strip()
+        clean = _strip_noise_symbols(without_tags or stripped)
+        if not clean or not any(unicodedata.category(c)[0] in ("L", "N") for c in clean):
+            continue
+        candidates.append(clean)
+
+    chosen = ""
+    if candidates:
+        first = candidates[0]
+        if (first.lower() in _GENERIC_OPENERS or (len(first.split()) <= 2 and len(first) < 15)) and len(candidates) > 1:
+            second = candidates[1]
+            chosen = second if first.lower() in _GENERIC_OPENERS else "{0} - {1}".format(first, second)
+        else:
+            chosen = first
+
+    code_ctx = _detect_code_context(raw, entities)
+    if code_ctx and (
+        not chosen
+        or re.match(r"^(?:import |from |def |class |function |const |let |#!/|sudo )", chosen)
+    ):
+        chosen = code_ctx
+
+    if not chosen:
+        url_m = re.search(r"https?://([^\s/]+)(/[^\s?#]*)?", raw or "")
+        if url_m:
+            chosen = _strip_noise_symbols(url_m.group(1) + " " + (url_m.group(2) or ""))
+
+    if chosen:
+        title = _trim_phrase(chosen, 68)
+        if title:
+            return safe_filename(title + ext)
+
+    stamp = (date or datetime.now()).strftime("%Y-%m-%d_%H-%M-%S")
+    return safe_filename("text_{0}_{1}{2}".format(stamp, message_id, ext))
+
+
+@dataclass(frozen=True)
+class TextInfo:
+    name: str
+    content: str
+    chars: int
+    lines: int
+    date: Optional[datetime]
+    style_summary: str
+
+
+def extract_post_text(message):
+    """Return (raw_text, entities) for a post, falling back to webpage preview text if needed."""
+    raw = getattr(message, "message", None)
+    if raw is None:
+        raw = getattr(message, "raw_text", None) or ""
+    entities = getattr(message, "entities", None) or ()
+    if not raw.strip():
+        web = getattr(message, "web_preview", None)
+        if web is not None:
+            parts = [p.strip() for p in (getattr(web, "title", None), getattr(web, "description", None), getattr(web, "url", None)) if p and str(p).strip()]
+            if parts:
+                return "\n\n".join(parts), ()
+    return raw, entities
+
+
+async def resolve_album_text(client: TelegramClient, entity, message, link: TelegramLink):
+    """If an album link points to a sibling without text, locate the sibling holding the caption."""
+    raw, _ = extract_post_text(message)
+    if raw.strip():
+        return message
+    grouped = getattr(message, "grouped_id", None)
+    if not grouped:
+        return message
+    probe_ids = list(range(max(1, link.message_id - 5), link.message_id + 6))
+    target_entity = getattr(message, "peer_id", None) or entity
+    try:
+        siblings = await client.get_messages(target_entity, ids=probe_ids)
+    except Exception:
+        return message
+    for sibling in siblings or []:
+        if sibling is not None and getattr(sibling, "grouped_id", None) == grouped:
+            s_raw, _ = extract_post_text(sibling)
+            if s_raw.strip():
+                return sibling
+    return message
+
+
+def inspect_text(message, link: TelegramLink, text_format: str = "txt") -> TextInfo:
+    """Format message text and compute its context-aware output filename."""
+    raw, entities = extract_post_text(message)
+    if not raw or not raw.strip():
+        raise TMediaError("Message #{0} has no text content to save.".format(link.message_id))
+
+    if text_format == "plain":
+        content = raw
+        ext = ".txt"
+        style_summary = "raw plain text (verbatim)"
+    else:
+        content = format_telegram_text(raw, entities)
+        ext = ".md" if text_format == "md" else ".txt"
+        style_summary = "exact layout + Telegram formatting" if entities else "exact layout (verbatim)"
+
+    if not content.endswith("\n"):
+        content += "\n"
+
+    date = getattr(message, "date", None)
+    name = suggest_text_filename(raw, entities, getattr(message, "id", link.message_id) or link.message_id, date, ext=ext)
+    return TextInfo(
+        name=name,
+        content=content,
+        chars=len(content),
+        lines=content.count("\n"),
+        date=date,
+        style_summary=style_summary,
+    )
+
+
+def text_panel(info: TextInfo, destination: Path, link: TelegramLink) -> Panel:
+    grid = Table.grid(padding=(0, 2))
+    grid.add_row(Text("Context file", style="dim"), Text(info.name, style="bold white"))
+    grid.add_row(Text("Size", style="dim"), Text("{0:,} chars · {1} lines".format(info.chars, info.lines), style="white"))
+    grid.add_row(Text("Formatting", style="dim"), Text(info.style_summary, style="white"))
+    grid.add_row(Text("Message", style="dim"), Text("#{0}  ({1})".format(link.message_id, link.kind), style="white"))
+    stamp = info.date.strftime("%Y-%m-%d %H:%M:%S UTC") if info.date else "unknown"
+    grid.add_row(Text("Posted", style="dim"), Text(stamp, style="white"))
+    grid.add_row(Text("Save to", style="dim"), Text(str(destination), style="cyan"))
+    return Panel(grid, title="Text post found", border_style="cyan", title_align="left")
+
+
+# ---------------------------------------------------------------------------
 # 6. Download engines, atomic writes and metadata
 # ---------------------------------------------------------------------------
 
@@ -1625,6 +1969,9 @@ class Options:
     overwrite: bool
     skip_existing: bool
     interactive: bool
+    text_only: bool = False
+    text_format: str = "txt"
+    in_batch: bool = False
 
 
 async def parallel_download(client, document, tmp: Path, size: int, reporter, task) -> bool:
@@ -1718,31 +2065,100 @@ def apply_metadata(path: Path, date: Optional[datetime]) -> None:
         pass
 
 
-def decide_existing(path: Path, opts: Options) -> str:
+def _ask_confirm(reporter, prompt_text: str, default: bool = False) -> bool:
+    ask_fn = getattr(reporter, "confirm", None)
+    if callable(ask_fn):
+        return ask_fn(prompt_text, default=default)
+    return Confirm.ask(prompt_text, default=default)
+
+
+def decide_existing(path: Path, opts: Options, reporter=None) -> str:
     """Never silently rename a file: overwrite, skip, or ask (interactive)."""
     if not path.exists():
         return "download"
     if opts.overwrite:
         return "overwrite"
-    if opts.skip_existing or not opts.interactive:
+    if opts.skip_existing or not opts.interactive or opts.in_batch:
         return "skip"
     return (
         "overwrite"
-        if Confirm.ask("[bold yellow]'{0}' already exists. Overwrite?[/]".format(escape(path.name)), default=False)
+        if _ask_confirm(
+            reporter,
+            "[bold yellow]'{0}' already exists. Overwrite?[/]".format(escape(path.name)),
+            default=False,
+        )
         else "skip"
     )
 
 
+def save_text_post(info: TextInfo, link: TelegramLink, opts: Options, reporter) -> str:
+    """Atomically write formatted text to a context-named file and restore mtime."""
+    destination = (opts.output / info.name).resolve()
+    if destination.parent != opts.output.resolve():
+        raise TMediaError("Refusing to write outside the download directory (unsafe filename).")
+
+    if decide_existing(destination, opts, reporter) == "skip":
+        reporter.say("[!] Skipped: '{0}' already exists in {1}".format(info.name, opts.output), "yellow")
+        return "skipped"
+
+    if opts.interactive:
+        reporter.info(text_panel(info, destination, link))
+
+    tmp = opts.output / (".tmedia-" + uuid.uuid4().hex + ".part")
+    try:
+        data = info.content.encode("utf-8")
+        fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(str(tmp), str(destination))
+        apply_metadata(destination, info.date)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+    reporter.say("[+] Saved -> {0}  ({1})".format(destination, human_size(destination.stat().st_size)), "bold green")
+    return "downloaded"
+
+
 async def download_once(client, link: TelegramLink, opts: Options, reporter) -> str:
-    """Fetch + save one link. Returns 'downloaded', 'skipped' or raises."""
+    """Fetch + save one link (media or text-only). Returns 'downloaded', 'skipped' or raises."""
     message = await resolve_message(client, link)
-    info = inspect_media(message, link)
+
+    if opts.text_only:
+        raw_txt, _ = extract_post_text(message)
+        if not raw_txt.strip() and getattr(message, "grouped_id", None):
+            message = await resolve_album_text(client, getattr(message, "peer_id", None) or link.entity, message, link)
+        tinfo = inspect_text(message, link, opts.text_format)
+        return save_text_post(tinfo, link, opts, reporter)
+
+    try:
+        info = inspect_media(message, link)
+    except TMediaError as media_err:
+        raw_txt, _ = extract_post_text(message)
+        if raw_txt.strip():
+            if opts.interactive and not opts.in_batch:
+                if _ask_confirm(
+                    reporter,
+                    "[bold cyan]Post #{0} has text only (no media). Download formatted text?[/]".format(link.message_id),
+                    default=True,
+                ):
+                    tinfo = inspect_text(message, link, opts.text_format)
+                    return save_text_post(tinfo, link, opts, reporter)
+            raise TMediaError(
+                "Message #{0} contains text only (no media). Use --text / -t (or Menu [3]) to download the formatted text.".format(
+                    link.message_id
+                )
+            )
+        raise media_err
 
     destination = (opts.output / info.name).resolve()
     if destination.parent != opts.output.resolve():
         raise TMediaError("Refusing to write outside the download directory (unsafe filename).")
 
-    if decide_existing(destination, opts) == "skip":
+    if decide_existing(destination, opts, reporter) == "skip":
         reporter.say("[!] Skipped: '{0}' already exists in {1}".format(info.name, opts.output), "yellow")
         return "skipped"
 
@@ -1877,6 +2293,13 @@ class Reporter:
 
     def say(self, text: str, style: str = "white") -> None:
         self.progress.console.print(Text(text, style=style))
+
+    def confirm(self, prompt_text: str, default: bool = False) -> bool:
+        self.progress.stop()
+        try:
+            return Confirm.ask(prompt_text, default=default)
+        finally:
+            self.progress.start()
 
     def info(self, renderable) -> None:
         self.progress.console.print(renderable)
@@ -2017,6 +2440,7 @@ async def batch_mode(client, opts: Options, batch_file: Optional[Path] = None) -
         if not links:
             return
 
+        batch_opts = dataclass_replace(opts, in_batch=True)
         reporter.start_overall(len(links))
         totals = {"downloaded": 0, "skipped": 0, "failed": 0}
 
@@ -2026,7 +2450,7 @@ async def batch_mode(client, opts: Options, batch_file: Optional[Path] = None) -
             async def run_one(link: TelegramLink) -> None:
                 async with semaphore:
                     try:
-                        totals[await process_link(client, link, opts, reporter)] += 1
+                        totals[await process_link(client, link, batch_opts, reporter)] += 1
                     finally:
                         reporter.advance_overall()
 
@@ -2034,7 +2458,7 @@ async def batch_mode(client, opts: Options, batch_file: Optional[Path] = None) -
         else:
             # Sequential, exactly as specified: one clean bar per file.
             for item in links:
-                totals[await process_link(client, item, opts, reporter)] += 1
+                totals[await process_link(client, item, batch_opts, reporter)] += 1
                 reporter.advance_overall()
 
         summary = Text()
@@ -2047,6 +2471,18 @@ async def batch_mode(client, opts: Options, batch_file: Optional[Path] = None) -
         reporter.info(Panel(summary, title="Batch summary", border_style="cyan", title_align="left"))
 
 
+async def text_only_mode(client, opts: Options) -> None:
+    raw = Prompt.ask("[bold cyan]Paste a Telegram post URL (or .txt batch file path)[/]").strip().strip("\"'")
+    if not raw:
+        return
+    text_opts = dataclass_replace(opts, text_only=True)
+    candidate = Path(raw).expanduser()
+    if "://" not in raw and not raw.startswith(("t.me/", "telegram.me/", "telegram.dog/")) and candidate.is_file():
+        await batch_mode(client, text_opts, batch_file=candidate)
+    else:
+        await direct_mode(client, text_opts, url=raw)
+
+
 async def menu_loop(client, opts: Options) -> None:
     while True:
         menu = Text()
@@ -2054,19 +2490,23 @@ async def menu_loop(client, opts: Options) -> None:
         menu.append("Download Media via Direct Link\n", style="white")
         menu.append("  [2] ", style="bold cyan")
         menu.append("Download Media from a Text File (Batch Mode)\n", style="white")
+        menu.append("  [3] ", style="bold cyan")
+        menu.append("Download Text Only (Preserve Exact Formatting)\n", style="white")
         menu.append("  [0] ", style="dim cyan")
         menu.append("Exit\n", style="dim")
         console.print(Panel(menu, title="Main Menu", border_style="cyan", title_align="left"))
 
-        choice = Prompt.ask("[bold]Select an option[/]", choices=["0", "1", "2"], default="1")
+        choice = Prompt.ask("[bold]Select an option[/]", choices=["0", "1", "2", "3"], default="1")
         if choice == "0":
             console.print(Text("[+] Bye!", style="bold cyan"))
             return
         try:
             if choice == "1":
                 await direct_mode(client, opts)
-            else:
+            elif choice == "2":
                 await batch_mode(client, opts)
+            else:
+                await text_only_mode(client, opts)
         except KeyboardInterrupt:
             console.print(Text("[i] Returning to the main menu.", style="yellow"))
 
@@ -2085,6 +2525,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  tmedia                                   interactive menu\n"
             "  tmedia -l https://t.me/c/1234567890/42  one private-channel post\n"
+            "  tmedia -t -l https://t.me/channel/123   text only, exact format & context name\n"
             "  tmedia -b ~/links.txt                   batch (no GUI picker)\n"
             "  tmedia -o ~/Videos -j 3                 3 concurrent batch links\n"
             "  tmedia --doctor                         offline credential/session check\n"
@@ -2101,6 +2542,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-o", "--output", metavar="DIR", default=None, help="destination directory (default: $TMEDIA_DOWNLOAD_DIR or ~/Downloads)")
     parser.add_argument("-j", "--jobs", type=int, default=1, metavar="N", help="concurrent links in batch mode (default: 1 = sequential)")
     parser.add_argument("-w", "--workers", type=int, default=DEFAULT_WORKERS, metavar="N", help="parallel connections per large file (default: 4)")
+    parser.add_argument("-t", "--text", action="store_true", help="download post text only (preserves exact formatting; context-named file)")
+    parser.add_argument("--text-format", choices=("txt", "md", "plain"), default="txt", help="style for text downloads: txt (formatted), md, or plain raw text")
     parser.add_argument("--no-parallel", action="store_true", help="always use Telethon's single-stream downloader")
     collision = parser.add_mutually_exclusive_group()
     collision.add_argument("--overwrite", action="store_true", help="always overwrite an existing file")
@@ -2140,6 +2583,8 @@ def build_options(args) -> Options:
         overwrite=bool(args.overwrite),
         skip_existing=bool(args.skip_existing),
         interactive=not (args.link or args.batch),
+        text_only=bool(getattr(args, "text", False)),
+        text_format=getattr(args, "text_format", "txt") or "txt",
     )
 
 

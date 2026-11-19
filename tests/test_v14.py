@@ -91,10 +91,11 @@ def opts(**overrides):
 
 # ---------------------------------------------------------------------------
 print("A) version, pure single-account CLI, rich link normalization, clean errors")
-ok(m.__version__ == "1.3.0", "version is 1.3.0")
+ok(m.__version__ == "1.4.0", "version is 1.4.0")
 
 parser = m.build_parser()
 opt_names = {opt for action in parser._actions for opt in action.option_strings}
+ok("-t" in opt_names and "--text" in opt_names and "--text-format" in opt_names, "text download flags present")
 for removed in ("--login-account", "--add-account", "--list-accounts", "--account", "--single-account"):
     ok(removed not in opt_names, f"no multi-account flag {removed}")
 
@@ -410,4 +411,121 @@ try:
 finally:
     m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE = old_cfg, old_cf, old_sf
 
-print("\n*** V1.3 SINGLE-ACCOUNT TEST SUITE PASSED ***")
+# ---------------------------------------------------------------------------
+print("E) text-only mode: exact formatting preservation + context-aware naming (v1.4)")
+STAMP_TXT = datetime(2026, 11, 19, 9, 10, 11, tzinfo=timezone.utc)
+
+
+def u16_span(full_text: str, sub: str):
+    u = m.helpers.add_surrogate(full_text)
+    idx = u.index(m.helpers.add_surrogate(sub))
+    return idx, len(m.helpers.add_surrogate(sub))
+
+
+raw_post = (
+    "━━━━━━━━━━━━━━\n"
+    "@tech_tips | #Linux\n"
+    "━━━━━━━━━━━━━━\n\n"
+    "🔥 Ubuntu Server Hardening Checklist \n\n"
+    "1. Enable bold italic defense\n"
+    "Quote line 1\nQuote line 2\n"
+    "sudo ufw enable\n"
+    "Official docs"
+)
+ents_post = [
+    m.types.MessageEntityBold(*u16_span(raw_post, "Ubuntu Server Hardening Checklist \n")),
+    m.types.MessageEntityBold(*u16_span(raw_post, "bold italic")),
+    m.types.MessageEntityItalic(*u16_span(raw_post, "italic")),
+    m.types.MessageEntityBlockquote(*u16_span(raw_post, "Quote line 1\nQuote line 2")),
+    m.types.MessageEntityPre(*u16_span(raw_post, "sudo ufw enable"), language="bash"),
+    m.types.MessageEntityTextUrl(*u16_span(raw_post, "Official docs"), url="https://ubuntu.com/docs"),
+]
+
+formatted = m.format_telegram_text(raw_post, ents_post)
+ok("**Ubuntu Server Hardening Checklist**" in formatted, "bold heading trimmed cleanly off trailing newline")
+ok("**bold __italic__**" in formatted, "nested bold+italic closes in valid order around emojis")
+ok("> Quote line 1\n> Quote line 2" in formatted, "multi-line blockquote preserved")
+ok("```bash\nsudo ufw enable\n```" in formatted, "fenced code block + language preserved")
+ok("[Official docs](https://ubuntu.com/docs)" in formatted, "embedded hyperlink preserved")
+
+# Context filename checks
+ok(
+    m.suggest_text_filename(raw_post, ents_post, 50, STAMP_TXT) == "Ubuntu Server Hardening Checklist.txt",
+    "context naming skips dividers/@mentions/#tags and identifies heading",
+)
+bn_post = "📌 আজকে আমরা শিখবো কীভাবে Linux সার্ভারে Firewall সেটআপ করতে হয়\n\nপ্রথমে..."
+bn_name = m.suggest_text_filename(bn_post, None, 51, STAMP_TXT)
+ok(bn_name.startswith("আজকে আমরা শিখবো") and bn_name.endswith(".txt"), "Bengali context title preserved safely")
+code_post = "import socket\n\ndef scan_ports(host):\n    return []"
+ok(
+    m.suggest_text_filename(code_post, [m.types.MessageEntityPre(0, len(code_post), language="python")], 52, STAMP_TXT)
+    == "python scan_ports snippet.txt",
+    "code-only post named from language + symbol",
+)
+
+
+# End-to-end save via download_once with text_only=True + interactive fallback
+class TextMsgClient:
+    def __init__(self, msg):
+        self.msg = msg
+
+    async def get_messages(self, entity, ids=None, **kwargs):
+        if isinstance(ids, list):
+            return [self.msg]
+        return self.msg
+
+
+text_link = m.parse_link("https://t.me/tech_tips/50")
+msg_obj = SimpleNamespace(
+    id=50, date=STAMP_TXT, file=None, media=None,
+    message=raw_post, raw_text=raw_post, entities=ents_post, web_preview=None,
+)
+rep_txt = Reporter()
+res_txt = run(m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=True), rep_txt))
+ok(res_txt == "downloaded", "download_once(text_only=True) succeeded")
+saved_txt = DOWNLOADS / "Ubuntu Server Hardening Checklist.txt"
+ok(saved_txt.is_file(), "context-named .txt file created")
+ok(saved_txt.read_text(encoding="utf-8") == formatted + "\n", "saved content matches exact formatted text")
+ok(int(saved_txt.stat().st_mtime) == int(STAMP_TXT.timestamp()), "message timestamp restored as mtime")
+
+# --text-format plain and md
+res_md = run(m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=True, text_format="md"), rep_txt))
+ok(res_md == "downloaded" and (DOWNLOADS / "Ubuntu Server Hardening Checklist.md").is_file(), "--text-format md writes .md")
+saved_txt.unlink()
+res_plain = run(m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=True, text_format="plain"), rep_txt))
+ok(res_plain == "downloaded" and saved_txt.read_text(encoding="utf-8") == raw_post + "\n", "--text-format plain writes verbatim raw_text")
+
+# Non-interactive media mode rejects text-only with helpful -t / Menu [3] hint
+try:
+    run(m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=False, interactive=False), rep_txt))
+    raise AssertionError("expected TMediaError hint")
+except m.TMediaError as exc:
+    ok("--text" in str(exc) and "Menu [3]" in str(exc), "clear -t / Menu [3] tip on text-only post in media mode")
+
+# Interactive media mode prompts and saves text when confirmed
+saved_txt.unlink()
+orig_confirm = m.Confirm.ask
+m.Confirm.ask = lambda *a, **kw: True
+try:
+    res_interactive = run(
+        m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=False, interactive=True), rep_txt)
+    )
+    ok(res_interactive == "downloaded" and saved_txt.is_file(), "interactive media mode saves text when user confirms")
+finally:
+    m.Confirm.ask = orig_confirm
+
+# Main Menu option [3] dispatches text_only_mode
+menu_calls = []
+orig_text_mode, orig_prompt = m.text_only_mode, m.Prompt.ask
+async def fake_text_mode(client, options):
+    menu_calls.append("text_only")
+answers_m = iter(["3", "0"])
+m.text_only_mode = fake_text_mode
+m.Prompt.ask = lambda *a, **kw: next(answers_m)
+try:
+    run(m.menu_loop(TextMsgClient(msg_obj), opts()))
+    ok(menu_calls == ["text_only"], "Main Menu [3] dispatches text_only_mode")
+finally:
+    m.text_only_mode, m.Prompt.ask = orig_text_mode, orig_prompt
+
+print("\n*** V1.4 SINGLE-ACCOUNT + TEXT-ONLY TEST SUITE PASSED ***")

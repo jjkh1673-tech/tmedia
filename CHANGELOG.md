@@ -4,6 +4,27 @@ All notable changes to tmedia are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [1.4.0] — 2026-11-19
+
+### Added — text-only download with exact formatting & context naming
+- **Main Menu `[3] Download Text Only (Preserve Exact Formatting)`** — accepts
+  either a post URL or a `.txt` batch file path.
+- **`-t` / `--text`** and **`--text-format {txt,md,plain}`** CLI options:
+  save **only** a post's text (works for text-only posts, captioned media
+  posts, and `grouped_id` album captions via `resolve_album_text()`).
+- **Exact formatting reconstruction (`format_telegram_text`)**: preserves
+  exact newlines, blank paragraphs, indentation, and UTF-16-accurate Telegram
+  entities (`**bold**`, `__italic__`, `~~strike~~`, `||spoiler||`, `` `code` ``,
+  fenced ```` ```lang ```` code blocks, `> blockquote`, and `[text](url)`
+  hyperlinks), trimming trailing-space entity edges cleanly.
+- **Context-aware automatic naming (`suggest_text_filename`)**: identifies the
+  topic/heading of the text (skipping decorative dividers, `@channel` promo
+  headers, and `#hashtags`, supporting Unicode/Bengali titles as well as
+  code-language + symbol detection) to name the file cleanly instead of generic
+  `text_123.txt`.
+- **Interactive text fallback**: when choosing media mode `[1]` on a text-only
+  post, tmedia offers to save the formatted text right away instead of failing.
+
 ## [1.3.0] — 2026-11-19
 
 ### Added — deep single-account link & media detection

@@ -48,7 +48,7 @@ jobs:
 
       - name: Offline test suites (no Telegram account needed)
         run: |
-          python3 tests/test_v13.py
+          python3 tests/test_v14.py
           python3 tests/test_engine.py
 
       - name: CLI smoke test
