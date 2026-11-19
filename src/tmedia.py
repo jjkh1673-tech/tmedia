@@ -19,11 +19,10 @@ Design goals
   existing authorised Telethon session anywhere on the machine is reused.
   `--export-profile` / `--import-profile` move a login between PCs with no
   new code. Only if nothing is recoverable is a compact `>` guide shown.
-* Universal access (v1.2): ONE api_id/api_hash pair drives every authorised
-  session on this machine. Pin the account that can see the post with
-  `--account`; otherwise tmedia automatically tries the other logged-in
-  accounts when a private/restricted post is invisible, so public and private
-  links both resolve with zero new login.
+* Deep single-account detection (v1.3): your ONE logged-in session resolves
+  public posts, t.me/s/ previews, tg:// deep links, private /c/ channels
+  (across cache, folders, active + archived dialogs, and forwarded copies in
+  Saved Messages), linked ?comment= discussions, album anchors and web media.
 * Async I/O plus an optional multi-connection (strided chunk) downloader for
   large documents, with an automatic, transparent fallback to Telethon's
   battle-tested ``download_media`` if the fast path cannot be used.
@@ -48,7 +47,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import json
 import math
 import mimetypes
@@ -68,7 +66,7 @@ from pathlib import Path
 from typing import Optional, Sequence, Union
 from urllib.parse import parse_qs, unquote, urlparse
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 APP_NAME = "tmedia"
 
 # ---------------------------------------------------------------------------
@@ -123,13 +121,7 @@ DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads"
 ENV_API_ID_KEYS = ("TMEDIA_API_ID", "TELEGRAM_API_ID", "TG_API_ID", "API_ID")
 ENV_API_HASH_KEYS = ("TMEDIA_API_HASH", "TELEGRAM_API_HASH", "TG_API_HASH", "API_HASH")
 ENV_PHONE_KEYS = ("TMEDIA_PHONE", "TELEGRAM_PHONE", "TG_PHONE", "PHONE")
-PROFILE_MEMBERS = ("config.json", "session.session", "active_account")
-
-# v1.2: ONE API pair, many authorised accounts. Sessions are kept separately
-# so the account that can actually see a private post is never silently lost.
-ACCOUNTS_DIR = CONFIG_DIR / "accounts"
-ACTIVE_ACCOUNT_FILE = CONFIG_DIR / "active_account"
-MAX_EXTRA_ACCOUNTS = 8
+PROFILE_MEMBERS = ("config.json", "session.session")
 
 # All spellings accepted in JSON / .env configs (canonical first).
 API_ID_ALIASES = ("api_id", "API_ID", "apiId", "app_id") + ENV_API_ID_KEYS + tuple(
@@ -209,10 +201,6 @@ class TMediaError(Exception):
     """An error whose message is already safe and useful for a human."""
 
 
-class AccountAccessError(TMediaError):
-    """This account cannot see the post; another account should be tried."""
-
-
 def flood_seconds(exc: BaseException) -> Optional[int]:
     """Extract a FloodWait delay without depending on a specific class import."""
     if type(exc).__name__ != "FloodWaitError":
@@ -239,6 +227,9 @@ def humanize_error(exc: BaseException) -> str:
         secs = flood_seconds(exc)
         return "Telegram rate limit reached. Wait {0} seconds and try again.".format(secs or "a few")
 
+    if name == "ChatForwardsRestrictedError":
+        return "This channel has protected content (Telegram blocked saving/forwarding this media)."
+
     if name in {
         "ChannelPrivateError",
         "ChatForbiddenError",
@@ -246,7 +237,7 @@ def humanize_error(exc: BaseException) -> str:
         "UserNotParticipantError",
         "ChannelPublicGroupNaError",
     }:
-        return "You are not a member of this private channel. Join it in Telegram first."
+        return "Your logged-in account is not a member of this private channel. Join it in Telegram first."
 
     if name in {"InviteHashInvalidError", "InviteHashExpiredError", "InviteRequestSentError"}:
         return "That is an invite link, not a message link. Paste a link like https://t.me/c/123456/789"
@@ -302,38 +293,15 @@ def humanize_error(exc: BaseException) -> str:
 
     if isinstance(exc, ValueError):
         if "could not find the input entity" in detail.lower():
-            return "This chat is not visible to this account (not in dialogs, or you are not a member)."
+            return (
+                "Your logged-in account cannot see this private chat (not in your dialogs, or not a member)."
+            )
         return "The link / chat could not be resolved ({0}). Check the URL.".format(detail or "invalid value")
 
     if isinstance(exc, KeyboardInterrupt):
         return "Cancelled."
 
     return "{0}: {1}".format(name, detail or "unexpected error")
-
-
-# Errors that mean "THIS account cannot see it", not "the link is broken".
-ACCESS_ERROR_NAMES = {
-    "ChannelPrivateError", "ChatForbiddenError", "ChatAdminRequiredError",
-    "UserNotParticipantError", "ChannelPublicGroupNaError", "ChannelInvalidError",
-    "PeerIdInvalidError", "InputConstructorInvalidError", "MessageIdInvalidError",
-    "InviteHashInvalidError", "EntityNotFoundError",
-}
-
-
-def is_access_error(exc: BaseException) -> bool:
-    """True when another logged-in account may be able to see this post."""
-    if isinstance(exc, AccountAccessError):
-        return True
-    if type(exc).__name__ in ACCESS_ERROR_NAMES:
-        return True
-    if isinstance(exc, TMediaError):
-        text = str(exc).lower()
-        return any(word in text for word in (
-            "not a member", "not visible", "cannot see", "could not be found",
-            "deleted or does not exist", "no logged-in account", "not authorised",
-        ))
-    # Telethon raises ValueError("Could not find the input entity for ...")
-    return isinstance(exc, ValueError)
 
 
 # ---------------------------------------------------------------------------
@@ -353,19 +321,23 @@ class TelegramLink:
     topic_id: Optional[int] = None    # forum topic in /c/<chat>/<topic>/<msg>
     comment_id: Optional[int] = None  # ?comment=<id> discussion reply
     thread_id: Optional[int] = None   # ?thread=<id>
+    single: bool = False
 
 
 def parse_link(raw: str) -> TelegramLink:
     """
     Accepts and validates:
         https://t.me/durov/123
+        https://t.me/s/durov/123                (web-preview post link)
         t.me/durov/123?single
         https://t.me/c/1234567890/123
-        https://t.me/c/1234567890/12/987      (topic link)
+        https://t.me/c/1234567890/12/987        (topic link)
         https://telegram.me/durov/123
         https://t.me/durov/123?comment=45       (discussion reply)
+        tg://resolve?domain=durov&post=123
+        tg://privatepost?channel=1234567890&post=123
 
-    Rejects invite links, stories, album-less links and everything else with
+    Rejects invite links, stories, profile links and everything else with
     a short explanation instead of an exception traceback.
     """
     text = (raw or "").strip().strip("\"'<>,;")
@@ -376,15 +348,9 @@ def parse_link(raw: str) -> TelegramLink:
         text = "https://" + text.lstrip("/")
 
     parsed = urlparse(text)
+    scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
-    if host not in TELEGRAM_HOSTS:
-        raise TMediaError("Not a Telegram link. Expected a t.me / telegram.me message URL.")
-
-    parts = [unquote(p) for p in parsed.path.split("/") if p]
-    if not parts:
-        raise TMediaError("Incomplete link. A message URL must end with a message number.")
-
-    query = parse_qs(parsed.query or "")
+    query = parse_qs(parsed.query or "", keep_blank_values=True)
 
     def query_int(key: str) -> Optional[int]:
         for value in query.get(key, []):
@@ -394,6 +360,40 @@ def parse_link(raw: str) -> TelegramLink:
 
     comment_id = query_int("comment") or query_int("reply")
     thread_id = query_int("thread") or query_int("topic")
+    single = "single" in query
+
+    # Handle tg:// deep links generated by desktop/mobile clients
+    if scheme == "tg":
+        action = (parsed.netloc or parsed.path.lstrip("/")).lower()
+        if action == "privatepost":
+            raw_chan = (query.get("channel") or [""])[0].strip()
+            msg_id = query_int("post")
+            if not re.fullmatch(r"-?\d+", raw_chan) or not msg_id or msg_id <= 0:
+                raise TMediaError("Malformed tg://privatepost link.")
+            channel_id = int(raw_chan[4:]) if raw_chan.startswith("-100") else int(raw_chan)
+            if channel_id <= 0:
+                raise TMediaError("Malformed tg://privatepost channel id.")
+            return TelegramLink(
+                text, int("-100" + str(channel_id)), msg_id, channel_id, "private",
+                thread_id, comment_id, thread_id, single,
+            )
+        if action == "resolve":
+            domain = ((query.get("domain") or [""])[0]).strip().lstrip("@")
+            msg_id = query_int("post")
+            if not domain or not re.fullmatch(r"[A-Za-z0-9_]+", domain) or not msg_id or msg_id <= 0:
+                raise TMediaError("Malformed tg://resolve link (missing domain or post id).")
+            return TelegramLink(
+                text, domain, msg_id, None, "public", thread_id, comment_id, thread_id, single
+            )
+        raise TMediaError("Unsupported tg:// link. Paste a post link (t.me/... or tg://privatepost...).")
+
+    if host not in TELEGRAM_HOSTS:
+        raise TMediaError("Not a Telegram link. Expected a t.me / telegram.me message URL.")
+
+    parts = [unquote(p) for p in parsed.path.split("/") if p]
+    if not parts:
+        raise TMediaError("Incomplete link. A message URL must end with a message number.")
+
     head = parts[0].lower()
 
     if head.startswith("+") or head in {
@@ -402,9 +402,20 @@ def parse_link(raw: str) -> TelegramLink:
         "addtheme",
         "setlanguage",
         "share",
-        "s",
+        "boost",
     }:
-        raise TMediaError("That is an invite / story link, not a message link. Copy the post link instead.")
+        raise TMediaError("That is an invite / utility link, not a message link. Copy the post link instead.")
+
+    # Web preview post link: https://t.me/s/<username>/<message_id>
+    if head == "s":
+        if len(parts) < 3 or not re.fullmatch(r"\d+", parts[-1]):
+            raise TMediaError("That web preview URL needs a post number, e.g. https://t.me/s/channel/123")
+        parts = parts[1:]
+        head = parts[0].lower()
+
+    # Story link: https://t.me/<username>/s/<story_id>
+    if len(parts) >= 2 and parts[1].lower() == "s":
+        raise TMediaError("That is a story link, not a post message link. Copy the post link instead.")
 
     if head == "c":
         # /c/<chat_id>/<msg_id>  or  /c/<chat_id>/<topic_id>/<msg_id>
@@ -424,7 +435,7 @@ def parse_link(raw: str) -> TelegramLink:
 
         if channel_id <= 0 or message_id <= 0:
             raise TMediaError("Malformed private link: chat and message ids must be positive.")
-        return TelegramLink(text, entity, message_id, channel_id, "private", topic_id, comment_id, thread_id)
+        return TelegramLink(text, entity, message_id, channel_id, "private", topic_id, comment_id, thread_id, single)
 
     # Public link: /<username>/<message_id>[/<reply_id>]
     if len(parts) < 2 or not re.fullmatch(r"\d+", parts[-1]):
@@ -435,7 +446,7 @@ def parse_link(raw: str) -> TelegramLink:
     message_id = int(parts[-1])
     if message_id <= 0:
         raise TMediaError("Invalid message number in the link.")
-    return TelegramLink(text, username, message_id, None, "public", thread_id, comment_id, thread_id)
+    return TelegramLink(text, username, message_id, None, "public", thread_id, comment_id, thread_id, single)
 
 
 def safe_filename(name: str) -> str:
@@ -485,12 +496,6 @@ def harden_session_permissions() -> None:
         os.chmod(CONFIG_DIR, 0o700)
         for item in CONFIG_DIR.glob("session.session*"):
             os.chmod(item, 0o600)
-        if ACCOUNTS_DIR.is_dir():
-            os.chmod(ACCOUNTS_DIR, 0o700)
-            for item in ACCOUNTS_DIR.glob("*.session*"):
-                os.chmod(item, 0o600)
-        if ACTIVE_ACCOUNT_FILE.exists():
-            os.chmod(ACTIVE_ACCOUNT_FILE, 0o600)
     except OSError:
         pass  # never let a cosmetic chmod break a successful download
 
@@ -768,205 +773,6 @@ def auto_import_session() -> Optional[str]:
     return None
 
 
-# ---------------------------------------------------------------------------
-# 4b. Multi-account sessions (v1.2) -- ONE API pair, every authorised login
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Account:
-    label: str
-    path: Path
-    primary: bool = False
-
-
-def sanitize_label(text: str) -> str:
-    label = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(text).strip()).strip("-.")
-    return (label or "account")[:48]
-
-
-def ensure_accounts_dir() -> None:
-    ensure_config_dir()
-    try:
-        ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
-        os.chmod(ACCOUNTS_DIR, 0o700)
-    except OSError as exc:
-        raise TMediaError("Cannot create {0}: {1}".format(ACCOUNTS_DIR, humanize_error(exc)))
-
-
-def session_signature(path: Path) -> Optional[str]:
-    """Content hash, used so the same login is never registered twice."""
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-    except OSError:
-        return None
-
-
-def read_active_account() -> Optional[str]:
-    try:
-        return ACTIVE_ACCOUNT_FILE.read_text(encoding="utf-8").strip() or None
-    except OSError:
-        return None
-
-
-def write_active_account(label: str) -> None:
-    ensure_config_dir()
-    tmp = CONFIG_DIR / (".active_account." + uuid.uuid4().hex + ".tmp")
-    try:
-        tmp.write_text(label + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, ACTIVE_ACCOUNT_FILE)
-    except OSError as exc:
-        tmp.unlink(missing_ok=True)
-        raise TMediaError("Could not pin the account: {0}".format(humanize_error(exc)))
-
-
-def registered_accounts():
-    """Primary tmedia session + every valid named session in accounts/."""
-    found = []
-    seen = set()
-    if SESSION_FILE.exists() and is_telethon_session(SESSION_FILE):
-        found.append(Account("main", SESSION_FILE, True))
-        seen.add(session_signature(SESSION_FILE))
-    if ACCOUNTS_DIR.is_dir():
-        for path in sorted(ACCOUNTS_DIR.glob("*.session")):
-            if not is_telethon_session(path):
-                continue
-            signature = session_signature(path)
-            if signature and signature in seen:
-                continue
-            seen.add(signature)
-            found.append(Account(path.stem, path, not found))
-    return found
-
-
-def register_session(source: Path, label: Optional[str] = None) -> Account:
-    """Copy an authorised Telethon session into accounts/ (zero login)."""
-    source = Path(source).expanduser()
-    if not source.is_file() or not is_telethon_session(source):
-        raise TMediaError("Not an authorised Telethon .session file: {0}".format(source))
-    ensure_accounts_dir()
-    signature = session_signature(source)
-    for existing in ACCOUNTS_DIR.glob("*.session"):
-        if session_signature(existing) == signature:
-            return Account(existing.stem, existing, False)
-    name = sanitize_label(label or source.stem)
-    target = ACCOUNTS_DIR / (name + ".session")
-    try:
-        shutil.copyfile(source, target)
-        os.chmod(target, 0o600)
-    except OSError as exc:
-        raise TMediaError("Could not register the session: {0}".format(humanize_error(exc)))
-    return Account(name, target, False)
-
-
-def auto_register_sessions(limit: int = MAX_EXTRA_ACCOUNTS) -> int:
-    """Bounded, read-only discovery of the other logged-in accounts on this PC."""
-    ensure_accounts_dir()
-    known = {session_signature(acc.path) for acc in registered_accounts()}
-    added = 0
-    for candidate in iter_session_files():
-        if added >= limit:
-            break
-        try:
-            if candidate.resolve().parent == ACCOUNTS_DIR.resolve():
-                continue
-            signature = session_signature(candidate)
-            if not signature or signature in known or not is_telethon_session(candidate):
-                continue
-            register_session(candidate)
-            known.add(signature)
-            added += 1
-        except (OSError, TMediaError):
-            continue
-    return added
-
-
-def resolve_account_choice(args):
-    """Ordered accounts: pinned account first, then the rest as fallbacks."""
-    accounts = registered_accounts()
-    explicit = getattr(args, "session", None) or os.environ.get("TMEDIA_SESSION")
-    label = getattr(args, "account", None) or os.environ.get("TMEDIA_ACCOUNT")
-
-    def with_first(first: Account):
-        rest = [Account(a.label, a.path, False) for a in accounts
-                if a.path.resolve() != first.path.resolve()]
-        return [Account(first.label, first.path, True)] + rest
-
-    if explicit:
-        path = Path(explicit).expanduser()
-        if not path.is_file() or not is_telethon_session(path):
-            raise TMediaError("Not an authorised Telethon session: {0}".format(path))
-        write_active_account(path.resolve().as_posix())
-        return with_first(Account(sanitize_label(path.stem), path, True))
-
-    wanted = label or read_active_account()
-    if wanted:
-        if "/" in wanted:
-            path = Path(wanted)
-            if path.is_file() and is_telethon_session(path):
-                return with_first(Account(sanitize_label(path.stem), path, True))
-        for acc in accounts:
-            if acc.label == wanted:
-                if label:
-                    write_active_account(wanted)
-                return with_first(acc)
-        if label:
-            raise TMediaError("No account named '{0}'. Run 'tmedia --list-accounts'.".format(label))
-    return accounts
-
-
-def list_accounts() -> int:
-    """Offline report of every usable login; no Telegram connection needed."""
-    auto_register_sessions()
-    accounts = registered_accounts()
-    active = read_active_account()
-    head = Table.grid(padding=(0, 2))
-    head.add_row(Text("Config dir", style="dim"), Text(str(CONFIG_DIR), style="white"))
-    head.add_row(Text("Accounts", style="dim"), Text(str(len(accounts)), style="bold white"))
-    head.add_row(Text("Pinned", style="dim"), Text(active or "(auto: first account)", style="white"))
-    console.print(Panel(head, title="tmedia --list-accounts", border_style="cyan", title_align="left"))
-    if not accounts:
-        console.print(Text(
-            "[!] No authorised session found. Run 'tmedia' once, or use --import-profile.",
-            style="yellow"))
-        return 0
-    grid = Table.grid(padding=(0, 2))
-    grid.add_row(Text("ACCOUNT", style="bold"), Text("SESSION", style="bold"), Text("ROLE", style="bold"))
-    for acc in accounts:
-        mark = "* " if acc.label == active else "  "
-        grid.add_row(
-            Text(mark + acc.label, style="bold white"),
-            Text(str(acc.path), style="dim"),
-            Text("primary" if acc.primary else "fallback", style="green" if acc.primary else "cyan"),
-        )
-    console.print(grid)
-    console.print(Text(
-        "> Pin one:  tmedia --account <name> -l <link>     |  --single-account disables fallback",
-        style="cyan"), soft_wrap=True)
-    return 0
-
-
-def add_account(label: str, source: Optional[Path]) -> int:
-    """Register a second/third login so private posts are always reachable."""
-    if source is None:
-        for candidate in iter_session_files():
-            if (candidate.resolve() != SESSION_FILE.resolve()
-                    and candidate.resolve().parent != ACCOUNTS_DIR.resolve()
-                    and is_telethon_session(candidate)):
-                source = candidate
-                break
-        if source is None:
-            raise TMediaError("No other authorised session found. Pass --session /path/to/x.session.")
-    acc = register_session(Path(source), label)
-    write_active_account(acc.label)
-    console.print(Text(
-        "[+] Account '{0}' registered at {1} (no login code needed).".format(acc.label, acc.path),
-        style="bold green"))
-    console.print(Text("    Use it:  tmedia --account {0} -l <link>".format(acc.label), style="dim"))
-    return 0
-
-
 def load_credentials(args) -> Credentials:
     """Never ask for API credentials if they can be recovered automatically."""
     ensure_config_dir()
@@ -1024,13 +830,9 @@ def load_credentials(args) -> Credentials:
 
 
 def export_profile(target: Optional[Path]) -> int:
-    """Bundle config.json, main session and accounts/ so another PC needs ZERO login."""
+    """Bundle config.json + session.session so another PC needs ZERO login."""
     ensure_config_dir()
-    files = [(path, path.name) for path in (CONFIG_FILE, SESSION_FILE, ACTIVE_ACCOUNT_FILE) if path.is_file()]
-    if ACCOUNTS_DIR.is_dir():
-        for acc_file in sorted(ACCOUNTS_DIR.glob("*.session")):
-            if acc_file.is_file() and is_telethon_session(acc_file):
-                files.append((acc_file, "accounts/" + acc_file.name))
+    files = [path for path in (CONFIG_FILE, SESSION_FILE) if path.is_file()]
     if not files:
         console.print(Text("[!] Nothing to export yet - run tmedia once first.", style="bold red"))
         return 1
@@ -1041,8 +843,8 @@ def export_profile(target: Optional[Path]) -> int:
     tmp = destination.with_name(destination.name + ".tmp")
     try:
         with tarfile.open(str(tmp), "w:gz") as archive:
-            for path, arcname in files:
-                archive.add(str(path), arcname=arcname)
+            for path in files:
+                archive.add(str(path), arcname=path.name)
         os.chmod(tmp, 0o600)
         os.replace(tmp, destination)
     except Exception as exc:
@@ -1052,7 +854,7 @@ def export_profile(target: Optional[Path]) -> int:
     message = Text()
     message.append("[+] Profile: ", style="bold green")
     message.append(str(destination), style="white")
-    message.append("\n[!] Contains LIVE Telegram auth key(s) - keep private, NEVER commit it.", style="bold red")
+    message.append("\n[!] Contains a LIVE Telegram auth key - keep private, NEVER commit it.", style="bold red")
     message.append("\n    On the new machine: ", style="dim")
     message.append("tmedia --import-profile " + str(destination), style="bold cyan")
     console.print(message)
@@ -1073,30 +875,20 @@ def import_profile(source: Path) -> int:
                 if raw_name.startswith("/") or ".." in raw_name.split("/"):
                     continue
                 parts = [p for p in posixpath.normpath(raw_name).split("/") if p and p != "."]
-                if not member.isfile() or member.size > 8 * 1024 * 1024:
+                if len(parts) != 1 or parts[0] not in PROFILE_MEMBERS or not member.isfile() or member.size > 8 * 1024 * 1024:
                     continue
-                if len(parts) == 1 and parts[0] in PROFILE_MEMBERS:
-                    dest_dir = CONFIG_DIR
-                    rel_label = parts[0]
-                    dest_name = parts[0]
-                elif len(parts) == 2 and parts[0] == "accounts" and re.fullmatch(r"[A-Za-z0-9_.-]+\.session", parts[1]):
-                    ensure_accounts_dir()
-                    dest_dir = ACCOUNTS_DIR
-                    rel_label = "accounts/" + parts[1]
-                    dest_name = parts[1]
-                else:
-                    continue
+                name = parts[0]
                 handle = archive.extractfile(member)
                 if handle is None:
                     continue
                 data = handle.read()
-                tmp = dest_dir / ("." + dest_name + "." + uuid.uuid4().hex + ".tmp")
+                tmp = CONFIG_DIR / ("." + name + "." + uuid.uuid4().hex + ".tmp")
                 fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "wb") as out:
                     out.write(data)
-                os.replace(tmp, dest_dir / dest_name)
-                os.chmod(dest_dir / dest_name, 0o600)
-                imported.append(rel_label)
+                os.replace(tmp, CONFIG_DIR / name)
+                os.chmod(CONFIG_DIR / name, 0o600)
+                imported.append(name)
     except Exception as exc:
         raise TMediaError("Profile is invalid or unreadable: {0}".format(humanize_error(exc)))
     if not imported:
@@ -1104,81 +896,6 @@ def import_profile(source: Path) -> int:
     console.print(
         Text("[+] Imported {0} - run 'tmedia' with no new login.".format(", ".join(imported)), style="bold green")
     )
-    return 0
-
-
-async def login_account(args) -> int:
-    """Log in an additional Telegram account using the SAME saved API pair."""
-    if not args.no_banner:
-        print_banner()
-    creds = load_credentials(args)
-    ensure_accounts_dir()
-    explicit = None if args.login_account == "@auto" else sanitize_label(args.login_account)
-    tmp_session = ACCOUNTS_DIR / (".login-" + uuid.uuid4().hex + ".session")
-
-    console.print(Text(
-        "[*] Adding a Telegram account using your saved API ID ({0}) - no new API registration needed.".format(
-            creds.api_id
-        ),
-        style="dim green",
-    ))
-    client = TelegramClient(
-        str(tmp_session),
-        creds.api_id,
-        creds.api_hash,
-        device_model="TMEDIA CLI",
-        system_version="{0} {1}".format(platform.system(), platform.release()),
-        app_version=__version__,
-        lang_code="en",
-        flood_sleep_threshold=60,
-        request_retries=4,
-        connection_retries=4,
-        timeout=15,
-    )
-    await client.connect()
-    who = ""
-    user_id = 0
-    try:
-        if not await client.is_user_authorized():
-            await interactive_login(client, "", tmp_session)
-        me = await client.get_me()
-        user_id = getattr(me, "id", 0) or 0
-        username = getattr(me, "username", None)
-        who = "@" + username if username else (getattr(me, "first_name", None) or str(user_id))
-    except BaseException:
-        await client.disconnect()
-        for leftover in ACCOUNTS_DIR.glob(tmp_session.name + "*"):
-            leftover.unlink(missing_ok=True)
-        raise
-    await client.disconnect()
-
-    label = explicit or sanitize_label(
-        (who.lstrip("@") if who.startswith("@") else "") or ("user_" + str(user_id or "account"))
-    )
-    if label == "main":
-        label = "account2"
-    target = ACCOUNTS_DIR / (label + ".session")
-    if explicit is None:
-        index = 2
-        while target.exists():
-            target = ACCOUNTS_DIR / ("{0}_{1}.session".format(label, index))
-            index += 1
-        label = target.stem
-
-    os.replace(tmp_session, target)
-    os.chmod(target, 0o600)
-    for leftover in ACCOUNTS_DIR.glob(tmp_session.name + "*"):
-        leftover.unlink(missing_ok=True)
-    harden_session_permissions()
-
-    console.print(Text(
-        "[+] Logged in as {0} -> saved as account '{1}' (same API, main account untouched).".format(who, label),
-        style="bold green",
-    ))
-    console.print(Text(
-        "    tmedia will now try all accounts automatically, or pin it:  tmedia --account {0} -l <link>".format(label),
-        style="dim",
-    ))
     return 0
 
 
@@ -1199,13 +916,6 @@ def doctor() -> int:
     grid.add_row(Text("Config dir", style="dim"), Text(str(CONFIG_DIR), style="white"))
     grid.add_row(Text("API credentials", style="dim"), Text(discovered[1] if discovered else "NOT FOUND", style="green" if discovered else "bold red"))
     grid.add_row(Text("Session", style="dim"), Text(session_state, style="green" if "valid" in session_state else "yellow"))
-    auto_register_sessions()
-    found_accounts = registered_accounts()
-    grid.add_row(
-        Text("Accounts", style="dim"),
-        Text("{0} usable; active: {1}".format(len(found_accounts), read_active_account() or "auto"),
-             style="green" if found_accounts else "yellow"),
-    )
     grid.add_row(Text("Telegram Desktop", style="dim"), Text(desktop or "not detected", style="white"))
     grid.add_row(Text("Downloads", style="dim"), Text(downloads, style="white"))
     grid.add_row(Text("Python", style="dim"), Text(platform.python_version() + " on " + platform.system(), style="white"))
@@ -1276,12 +986,10 @@ async def interactive_login(client: TelegramClient, phone: str,
     raise TMediaError("Too many failed login attempts. Start tmedia again.")
 
 
-async def open_client(creds: Credentials, session_path: Optional[Path] = None,
-                      allow_login: bool = True) -> TelegramClient:
-    """Connect once. Only the primary account may prompt for a login code."""
-    session_path = Path(session_path) if session_path else SESSION_FILE
+async def open_client(creds: Credentials) -> TelegramClient:
+    """Connect once; prompt for login only when the session is not authorised."""
     client = TelegramClient(
-        str(session_path),
+        str(SESSION_FILE),
         creds.api_id,
         creds.api_hash,
         device_model="TMEDIA CLI",
@@ -1296,11 +1004,7 @@ async def open_client(creds: Credentials, session_path: Optional[Path] = None,
     await client.connect()
     try:
         if not await client.is_user_authorized():
-            if not allow_login:
-                raise AccountAccessError(
-                    "Saved session '{0}' is not authorised; skipping it.".format(session_path.name)
-                )
-            await interactive_login(client, creds.phone, session_path)
+            await interactive_login(client, creds.phone, SESSION_FILE)
         harden_session_permissions()
     except BaseException:
         await client.disconnect()
@@ -1308,91 +1012,88 @@ async def open_client(creds: Credentials, session_path: Optional[Path] = None,
     return client
 
 
-class AccountPool:
-    """
-    ONE api_id/api_hash pair, several authorised accounts.
-
-    Clients are opened lazily: the pinned/primary account is tried first and
-    the others are connected only when Telegram says that account cannot see
-    the post. Every session is reused as-is, so no extra login is requested.
-    """
-
-    def __init__(self, creds: Credentials, accounts, try_all: bool = True):
-        self.creds = creds
-        self.accounts = list(accounts)
-        self.try_all = try_all
-        self._clients = {}
-        self._lock = None  # created inside the running loop (Python 3.8 safe)
-
-    def __len__(self) -> int:
-        return len(self.accounts)
-
-    async def _open(self, acc: Account):
-        if acc.label in self._clients:
-            return self._clients[acc.label]
-        if self._lock is None:
-            self._lock = asyncio.Lock()
-        async with self._lock:
-            if acc.label in self._clients:
-                return self._clients[acc.label]
-            try:
-                client = await open_client(self.creds, acc.path, allow_login=acc.primary)
-            except Exception as exc:  # one unusable extra account must not abort
-                self._clients[acc.label] = None
-                console.print(Text(
-                    "[i] Skipping unusable account '{0}': {1}".format(acc.label, humanize_error(exc)),
-                    style="dim yellow"))
-                return None
-            self._clients[acc.label] = client
-            return client
-
-    async def primary(self):
-        if not self.accounts:
-            raise TMediaError("No authorised Telegram session found. Run 'tmedia' once, or import a profile.")
-        client = await self._open(self.accounts[0])
-        if client is None:
-            raise TMediaError("The primary account could not connect. Try 'tmedia --list-accounts'.")
-        return client
-
-    async def candidates(self):
-        targets = self.accounts if self.try_all else self.accounts[:1]
-        for acc in targets:
-            client = await self._open(acc)
-            if client is not None:
-                yield acc, client
-
-    async def aclose(self) -> None:
-        for client in self._clients.values():
-            if client is not None:
-                try:
-                    await client.disconnect()
-                except Exception:
-                    pass
-        harden_session_permissions()
-
-
 # ---------------------------------------------------------------------------
-# 5. Message resolution and media inspection
+# 5. Deep single-account message resolution and media inspection
 # ---------------------------------------------------------------------------
+
+
+async def _find_in_folders(client: TelegramClient, channel_id: int) -> Optional[object]:
+    """Check custom Telegram dialog folders (often hold InputPeerChannel hashes)."""
+    try:
+        result = await client(functions.messages.GetDialogFiltersRequest())
+    except Exception:
+        return None
+    filters = getattr(result, "filters", result) if result is not None else ()
+    for item in filters or ():
+        for peer in tuple(getattr(item, "pinned_peers", ()) or ()) + tuple(getattr(item, "include_peers", ()) or ()):
+            if getattr(peer, "channel_id", None) == channel_id:
+                access_hash = getattr(peer, "access_hash", 0)
+                if access_hash:
+                    try:
+                        res = await client(
+                            functions.channels.GetChannelsRequest(
+                                id=[types.InputChannel(channel_id, access_hash)]
+                            )
+                        )
+                        for chat in getattr(res, "chats", None) or []:
+                            if getattr(chat, "id", None) == channel_id:
+                                return chat
+                    except Exception:
+                        return peer
+    return None
+
+
+async def _find_in_saved_dialogs(client: TelegramClient, channel_id: int) -> Optional[object]:
+    """Check saved/monoforum dialogs (Telegram Layer 204+)."""
+    try:
+        result = await client(
+            functions.messages.GetSavedDialogsRequest(
+                offset_date=None,
+                offset_id=0,
+                offset_peer=types.InputPeerEmpty(),
+                limit=100,
+                hash=0,
+            )
+        )
+        for chat in getattr(result, "chats", None) or []:
+            if getattr(chat, "id", None) == channel_id:
+                return chat
+    except Exception:
+        pass
+    return None
+
+
+async def _was_left_channel(client: TelegramClient, channel_id: int) -> bool:
+    try:
+        result = await client(functions.channels.GetLeftChannelsRequest(offset=0))
+        for chat in getattr(result, "chats", None) or []:
+            if getattr(chat, "id", None) == channel_id:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 async def resolve_private_chat(client: TelegramClient, channel_id: int) -> object:
     """
-    Turn a bare ``-100…`` id into an entity with an access_hash.
-
-    A fresh session has no entity cache: try the cache/API, then direct
-    channels.GetChannels(InputChannel(..., 0)), then warm the cache from both
-    active and archived dialogs. Failure is *per-account*: AccountPool simply
-    moves on to the next logged-in account.
+    Exhaustively resolve a private ``/c/<channel_id>`` peer using this ONE
+    logged-in account:
+      1) Local entity cache (-100..., PeerChannel, bare id)
+      2) channels.GetChannels([InputChannel(id, 0)])
+      3) messages.GetChats([id])
+      4) Custom dialog folders (GetDialogFilters)
+      5) Active + archived dialogs (iter_dialogs + iter_dialogs(folder=1))
+      6) Saved / monoforum dialogs (GetSavedDialogs)
     """
     peer_id = int("-100" + str(channel_id))
-    for candidate in (peer_id, types.PeerChannel(channel_id)):
+    for candidate in (peer_id, types.PeerChannel(channel_id), types.PeerChat(channel_id), channel_id):
         for resolver in (client.get_input_entity, client.get_entity):
             try:
                 return await resolver(candidate)
             except Exception:
                 pass
 
+    saw_private = False
     try:
         result = await client(
             functions.channels.GetChannelsRequest(id=[types.InputChannel(channel_id, 0)])
@@ -1402,9 +1103,7 @@ async def resolve_private_chat(client: TelegramClient, channel_id: int) -> objec
                 return chat
     except Exception as exc:
         if type(exc).__name__ in {"ChannelPrivateError", "ChatForbiddenError", "UserNotParticipantError"}:
-            raise AccountAccessError(
-                "This account is not a member of private channel {0}.".format(channel_id)
-            )
+            saw_private = True
 
     try:
         result = await client(functions.messages.GetChatsRequest(id=[channel_id]))
@@ -1413,6 +1112,10 @@ async def resolve_private_chat(client: TelegramClient, channel_id: int) -> objec
                 return chat
     except Exception:
         pass
+
+    found = await _find_in_folders(client, channel_id)
+    if found is not None:
+        return found
 
     for kwargs in ({}, {"folder": 1}):
         try:
@@ -1430,23 +1133,87 @@ async def resolve_private_chat(client: TelegramClient, channel_id: int) -> objec
         except Exception:
             pass
 
-    raise AccountAccessError(
-        "This account is not a member of private channel {0} (or the link is invalid).".format(channel_id)
+    found = await _find_in_saved_dialogs(client, channel_id)
+    if found is not None:
+        return found
+
+    if await _was_left_channel(client, channel_id):
+        raise TMediaError(
+            "Your account left private channel {0}. Rejoin it in Telegram with this account and retry.".format(
+                channel_id
+            )
+        )
+    if saw_private:
+        raise TMediaError(
+            "Your account is not a member of private channel {0}. Join it in Telegram first (or forward "
+            "the post to Saved Messages), then retry.".format(channel_id)
+        )
+    raise TMediaError(
+        "Your account cannot access private channel {0} (not a member, or the link is invalid). Join it "
+        "in Telegram with this account (or forward the post to Saved Messages) and retry.".format(channel_id)
     )
 
 
-async def resolve_comment(client, link: TelegramLink, base_message):
-    """Resolve a ``?comment=<id>`` discussion reply (best effort)."""
+async def _fetch_from_entity(client: TelegramClient, entity, message_id: int):
+    """Fetch a single message by ID, falling back to raw GetMessages if needed."""
+    message = await client.get_messages(entity, ids=message_id)
+    if message is not None:
+        return message
+    try:
+        input_entity = await client.get_input_entity(entity)
+        if isinstance(input_entity, (types.InputPeerChannel, types.InputChannel)):
+            inp_chan = types.InputChannel(input_entity.channel_id, input_entity.access_hash)
+            res = await client(
+                functions.channels.GetMessagesRequest(
+                    channel=inp_chan, id=[types.InputMessageID(message_id)]
+                )
+            )
+            for item in getattr(res, "messages", None) or []:
+                if getattr(item, "id", None) == message_id and type(item).__name__ != "MessageEmpty":
+                    return item
+    except Exception:
+        pass
+    return None
+
+
+async def recover_saved_forward(client: TelegramClient, link: TelegramLink):
+    """
+    If this single account is NOT in the private channel, check Saved Messages
+    ('me') in case the user forwarded that post to themselves.
+    """
+    if link.kind != "private" or link.channel_id is None:
+        return None
+    try:
+        history = await client.get_messages("me", limit=100)
+    except Exception:
+        return None
+    for message in history or []:
+        fwd = getattr(message, "fwd_from", None)
+        if fwd is None:
+            continue
+        pairs = (
+            (getattr(fwd, "from_id", None), getattr(fwd, "channel_post", None)),
+            (getattr(fwd, "saved_from_peer", None), getattr(fwd, "saved_from_msg_id", None)),
+        )
+        for peer, post_id in pairs:
+            if getattr(peer, "channel_id", None) == link.channel_id and post_id == link.message_id:
+                return message
+    return None
+
+
+async def resolve_comment(client, link: TelegramLink, entity, base_message):
+    """Resolve a ``?comment=<id>`` discussion reply (including linked groups)."""
     if not link.comment_id:
         return base_message
+    target = entity or link.entity
     try:
-        message = await client.get_messages(link.entity, ids=link.comment_id)
+        message = await client.get_messages(target, ids=link.comment_id)
         if message is not None:
             return message
     except Exception:
         pass
     try:
-        replies = await client.get_messages(link.entity, reply_to=link.message_id, limit=200)
+        replies = await client.get_messages(target, reply_to=link.message_id, limit=200)
         for message in replies or []:
             if getattr(message, "id", None) == link.comment_id:
                 return message
@@ -1454,29 +1221,72 @@ async def resolve_comment(client, link: TelegramLink, base_message):
         pass
     try:
         result = await client(
-            functions.messages.GetDiscussionMessageRequest(peer=link.entity, msg_id=link.message_id)
+            functions.messages.GetDiscussionMessageRequest(peer=target, msg_id=link.message_id)
         )
         for message in getattr(result, "messages", None) or []:
             if getattr(message, "id", None) == link.comment_id:
                 return message
+        # Comments live inside the linked discussion supergroup returned here.
+        discussion_peer = None
+        for msg in getattr(result, "messages", None) or []:
+            if getattr(msg, "peer_id", None) is not None:
+                discussion_peer = msg.peer_id
+                break
+        if discussion_peer is None:
+            chats = getattr(result, "chats", None) or []
+            if chats:
+                discussion_peer = chats[0]
+        if discussion_peer is not None:
+            comment_msg = await client.get_messages(discussion_peer, ids=link.comment_id)
+            if comment_msg is not None:
+                return comment_msg
     except Exception:
         pass
     return base_message
 
 
+async def resolve_album_anchor(client: TelegramClient, entity, message, link: TelegramLink):
+    """
+    If a link points to a caption/text anchor of an album (``grouped_id``) that
+    carries no file itself, inspect its immediate album neighbours.
+    """
+    if getattr(message, "file", None) is not None:
+        return message
+    grouped = getattr(message, "grouped_id", None)
+    if not grouped:
+        return message
+    probe_ids = list(range(max(1, link.message_id - 5), link.message_id + 6))
+    target_entity = getattr(message, "peer_id", None) or entity
+    try:
+        siblings = await client.get_messages(target_entity, ids=probe_ids)
+    except Exception:
+        return message
+    for sibling in siblings or []:
+        if (
+            sibling is not None
+            and getattr(sibling, "grouped_id", None) == grouped
+            and getattr(sibling, "file", None) is not None
+        ):
+            return sibling
+    return message
+
+
 async def resolve_message(client: TelegramClient, link: TelegramLink):
-    """Fetch one message, trying every way this account can legitimately see it."""
+    """Deep single-account fetch: every legitimate path for this ONE login."""
     message = None
+    resolved_entity = link.entity
     last_error = None
 
     try:
-        message = await client.get_messages(link.entity, ids=link.message_id)
+        message = await _fetch_from_entity(client, link.entity, link.message_id)
     except Exception as exc:
         last_error = exc
 
     if message is None and link.kind == "private":
         try:
-            message = await client.get_messages(types.PeerChannel(link.channel_id), ids=link.message_id)
+            message = await _fetch_from_entity(client, types.PeerChannel(link.channel_id), link.message_id)
+            if message is not None:
+                resolved_entity = types.PeerChannel(link.channel_id)
         except Exception as exc:
             if not isinstance(exc, ValueError) or last_error is None:
                 last_error = exc
@@ -1484,11 +1294,9 @@ async def resolve_message(client: TelegramClient, link: TelegramLink):
     if message is None and link.kind == "private":
         try:
             entity = await resolve_private_chat(client, link.channel_id)
-            message = await client.get_messages(entity, ids=link.message_id)
+            resolved_entity = entity
+            message = await _fetch_from_entity(client, entity, link.message_id)
         except Exception as exc:
-            # Prefer definitive AccountAccessError / RPC errors over an earlier
-            # cache-miss ValueError so we never hide "not a member" behind an
-            # internal entity-cache message.
             if (
                 isinstance(exc, TMediaError)
                 or not isinstance(exc, ValueError)
@@ -1497,10 +1305,16 @@ async def resolve_message(client: TelegramClient, link: TelegramLink):
             ):
                 last_error = exc
 
+    if message is None and link.kind == "private":
+        saved = await recover_saved_forward(client, link)
+        if saved is not None:
+            return saved
+
     if message is None and link.kind == "public":
         try:
             entity = await client.get_entity(link.entity)
-            message = await client.get_messages(entity, ids=link.message_id)
+            resolved_entity = entity
+            message = await _fetch_from_entity(client, entity, link.message_id)
         except Exception as exc:
             if (
                 isinstance(exc, TMediaError)
@@ -1513,12 +1327,10 @@ async def resolve_message(client: TelegramClient, link: TelegramLink):
     if message is None:
         if last_error is not None:
             raise last_error
-        raise AccountAccessError(
-            "Message #{0} is not visible to this account (deleted, or this account cannot see the post).".format(
-                link.message_id
-            )
-        )
-    return await resolve_comment(client, link, message)
+        raise TMediaError("Message #{0} was deleted or does not exist.".format(link.message_id))
+
+    message = await resolve_comment(client, link, resolved_entity, message)
+    return await resolve_album_anchor(client, resolved_entity, message, link)
 
 
 @dataclass(frozen=True)
@@ -1528,30 +1340,71 @@ class MediaInfo:
     mime_type: str
     date: Optional[datetime]
     document: Optional[object]  # telethon.tl.types.Document when applicable
+    target: Optional[object] = None  # unwrapped media object when message.file is None
+
+
+def _describe_non_downloadable(message, msg_id: int) -> str:
+    media = getattr(message, "media", None)
+    kind = type(media).__name__ if media is not None else ""
+    if kind == "MessageMediaPaidMedia":
+        return "Message #{0} is paid star media; download it directly in Telegram.".format(msg_id)
+    if kind == "MessageMediaStory":
+        return "Message #{0} embeds a story reference, which Telegram stores outside channel messages.".format(msg_id)
+    if kind == "MessageMediaPoll":
+        return "Message #{0} is a poll (no downloadable file).".format(msg_id)
+    if kind == "MessageMediaWebPage":
+        return "Message #{0} contains only an external webpage preview (no Telegram media file).".format(msg_id)
+    return "Message #{0} contains no downloadable media (text-only post, poll or service message).".format(msg_id)
+
+
+def _extract_unwrapped_media(message):
+    """Unwrap nested media types Telethon's Message.file property does not cover."""
+    media = getattr(message, "media", None)
+    game = getattr(media, "game", None)
+    if game is not None:
+        return getattr(game, "document", None) or getattr(game, "photo", None)
+    if type(media).__name__ == "MessageMediaPaidMedia":
+        for ext_item in getattr(media, "extended_media", ()) or ():
+            inner = getattr(ext_item, "media", None)
+            if inner is not None:
+                return getattr(inner, "document", None) or getattr(inner, "photo", None) or inner
+    return None
 
 
 def inspect_media(message, link: TelegramLink) -> MediaInfo:
     """Extract the exact original filename/extension/mime/size, or fail nicely."""
     media_file = getattr(message, "file", None)
-    if media_file is None:
-        raise TMediaError(
-            "Message #{0} contains no downloadable media (text-only post, poll or service message).".format(
-                link.message_id
-            )
-        )
+    extra_media = _extract_unwrapped_media(message) if media_file is None else None
 
-    mime = getattr(media_file, "mime_type", None) or "application/octet-stream"
-    size = getattr(media_file, "size", None)
+    if media_file is None and extra_media is None:
+        raise TMediaError(_describe_non_downloadable(message, link.message_id))
+
+    source_obj = media_file if media_file is not None else extra_media
+    mime = getattr(source_obj, "mime_type", None) or "application/octet-stream"
+    size = getattr(source_obj, "size", None)
     date = getattr(message, "date", None)
     try:
-        file_ext = getattr(media_file, "ext", None)
+        file_ext = getattr(media_file, "ext", None) if media_file is not None else None
     except Exception:  # exotic media can make mimetypes.guess_extension() grumpy
         file_ext = None
 
-    document = getattr(message.media, "document", None) or getattr(message, "document", None)
+    web_doc = getattr(getattr(message, "web_preview", None), "document", None)
+    document = (
+        getattr(getattr(message, "media", None), "document", None)
+        or getattr(message, "document", None)
+        or web_doc
+        or (extra_media if isinstance(extra_media, types.Document) else None)
+    )
     is_document = isinstance(document, types.Document)
 
-    original = getattr(media_file, "name", None)
+    original = getattr(media_file, "name", None) if media_file is not None else None
+    if not original and is_document:
+        for attr in getattr(document, "attributes", ()) or ():
+            fname = getattr(attr, "file_name", None)
+            if fname:
+                original = fname
+                break
+
     if original:
         # DocumentAttributeFilename: the *exact* original name. Only supply an
         # extension when Telegram stored none (some bots do that); the base
@@ -1560,14 +1413,20 @@ def inspect_media(message, link: TelegramLink) -> MediaInfo:
         if not os.path.splitext(name)[1] and file_ext:
             name += file_ext
     else:
-        # Photos / unnamed media have no filename on Telegram's side. Use
-        # Telethon-style a deterministic name; message id avoids collisions.
-        is_photo = isinstance(getattr(message, "media", None), types.MessageMediaPhoto)
+        is_photo = isinstance(getattr(message, "media", None), types.MessageMediaPhoto) or isinstance(
+            extra_media, (types.Photo, types.MessageMediaPhoto)
+        )
+        if not is_photo and getattr(getattr(message, "web_preview", None), "photo", None) and not is_document:
+            is_photo = True
+        if is_photo and mime == "application/octet-stream":
+            mime = "image/jpeg"
         ext = ".jpg" if is_photo else (file_ext or mimetypes.guess_extension(mime) or "")
         stamp = (date or datetime.now()).strftime("%Y-%m-%d_%H-%M-%S")
         name = "{0}_{1}_{2}{3}".format("photo" if is_photo else "media", stamp, message.id, ext)
 
-    return MediaInfo(safe_filename(name), size, mime, date, document if is_document else None)
+    return MediaInfo(
+        safe_filename(name), size, mime, date, document if is_document else None, extra_media
+    )
 
 
 def media_panel(info: MediaInfo, destination: Path, link: TelegramLink) -> Panel:
@@ -1737,7 +1596,9 @@ async def download_once(client, link: TelegramLink, opts: Options, reporter) -> 
             def on_progress(received, total):
                 reporter.update(task, received)
 
-            result = await client.download_media(message, file=str(tmp), progress_callback=on_progress)
+            result = await client.download_media(
+                info.target or message, file=str(tmp), progress_callback=on_progress
+            )
             if isinstance(result, (str, Path)) and Path(result) != tmp:
                 os.replace(str(result), tmp)
 
@@ -1762,53 +1623,13 @@ async def download_once(client, link: TelegramLink, opts: Options, reporter) -> 
             pass
 
 
-async def download_with_accounts(pool: AccountPool, link: TelegramLink,
-                                 opts: Options, reporter) -> str:
-    """
-    Try the pinned account first; if Telegram says it cannot see the post,
-    continue with the other logged-in accounts (all using the ONE API pair).
-    """
-    errors = []
-    tried = 0
-    previous = ""
-    async for account, client in pool.candidates():
-        tried += 1
-        if tried > 1:
-            reporter.say(
-                "[i] '{0}' cannot see this post - trying account '{1}'…".format(previous, account.label),
-                "yellow",
-            )
-        try:
-            return await download_once(client, link, opts, reporter)
-        except Exception as exc:
-            if not is_access_error(exc):
-                raise
-            errors.append((account.label, humanize_error(exc)))
-            previous = account.label
-    if tried == 0:
-        raise TMediaError("No usable Telegram account is logged in. Run 'tmedia' once, or import a profile.")
-    if tried > 1:
-        raise TMediaError(
-            "None of the {0} logged-in accounts can access this post. Telegram only shows private "
-            "channel posts to members ({1}). Join the channel with that account, then retry.".format(
-                tried, errors[-1][1] if errors else "private content"
-            )
-        )
-    detail = errors[-1][1] if errors else "This post could not be accessed."
-    if link.kind == "private" and len(pool.accounts) == 1 and len(registered_accounts()) <= 1:
-        detail += " If another account is a member, add it with 'tmedia --login-account' (same API)."
-    raise TMediaError(detail)
-
-
-async def process_link(source, link: TelegramLink, opts: Options, reporter) -> str:
+async def process_link(client, link: TelegramLink, opts: Options, reporter) -> str:
     """Error boundary for one link. One bad URL can never abort a batch."""
     attempt = 0
     while True:
         attempt += 1
         try:
-            if isinstance(source, AccountPool):
-                return await download_with_accounts(source, link, opts, reporter)
-            return await download_once(source, link, opts, reporter)
+            return await download_once(client, link, opts, reporter)
         except TMediaError as exc:
             reporter.say("[!] Error: {0}".format(exc), "bold red")
             return "failed"
@@ -1986,7 +1807,7 @@ def read_links(path: Path):
 # ---------------------------------------------------------------------------
 
 
-async def direct_mode(source, opts: Options, url: Optional[str] = None) -> None:
+async def direct_mode(client, opts: Options, url: Optional[str] = None) -> None:
     if url is None:
         url = Prompt.ask("[bold cyan]Paste a Telegram message / media URL[/]").strip()
     try:
@@ -1995,10 +1816,10 @@ async def direct_mode(source, opts: Options, url: Optional[str] = None) -> None:
         console.print(Text("[!] Error: {0}".format(exc), style="bold red"))
         return
     with Reporter(console, opts.workers) as reporter:
-        await process_link(source, link, opts, reporter)
+        await process_link(client, link, opts, reporter)
 
 
-async def batch_mode(source, opts: Options, batch_file: Optional[Path] = None) -> None:
+async def batch_mode(client, opts: Options, batch_file: Optional[Path] = None) -> None:
     if batch_file is None:
         batch_file = pick_txt_file()
         if batch_file is None:
@@ -2035,7 +1856,7 @@ async def batch_mode(source, opts: Options, batch_file: Optional[Path] = None) -
             async def run_one(link: TelegramLink) -> None:
                 async with semaphore:
                     try:
-                        totals[await process_link(source, link, opts, reporter)] += 1
+                        totals[await process_link(client, link, opts, reporter)] += 1
                     finally:
                         reporter.advance_overall()
 
@@ -2043,7 +1864,7 @@ async def batch_mode(source, opts: Options, batch_file: Optional[Path] = None) -
         else:
             # Sequential, exactly as specified: one clean bar per file.
             for item in links:
-                totals[await process_link(source, item, opts, reporter)] += 1
+                totals[await process_link(client, item, opts, reporter)] += 1
                 reporter.advance_overall()
 
         summary = Text()
@@ -2056,7 +1877,7 @@ async def batch_mode(source, opts: Options, batch_file: Optional[Path] = None) -
         reporter.info(Panel(summary, title="Batch summary", border_style="cyan", title_align="left"))
 
 
-async def menu_loop(source, opts: Options) -> None:
+async def menu_loop(client, opts: Options) -> None:
     while True:
         menu = Text()
         menu.append("  [1] ", style="bold cyan")
@@ -2073,9 +1894,9 @@ async def menu_loop(source, opts: Options) -> None:
             return
         try:
             if choice == "1":
-                await direct_mode(source, opts)
+                await direct_mode(client, opts)
             else:
-                await batch_mode(source, opts)
+                await batch_mode(client, opts)
         except KeyboardInterrupt:
             console.print(Text("[i] Returning to the main menu.", style="yellow"))
 
@@ -2100,11 +1921,6 @@ def build_parser() -> argparse.ArgumentParser:
             "  tmedia --export-profile                 copy this login to another PC\n"
             "  tmedia --import-profile ~/p.tar.gz      zero-login setup on that PC\n"
             "  tmedia --api-id 12345 --api-hash HASH   set credentials non-interactively\n"
-            "  tmedia --list-accounts                  every logged-in account\n"
-            "  tmedia --login-account [NAME]           log in another account (uses same API)\n"
-            "  tmedia --add-account work --session S   register an existing .session (zero login)\n"
-            "  tmedia --account work -l URL            pin that account for a private post\n"
-            "  tmedia --single-account -l URL          never try other accounts\n"
             "  tmedia --logout                         remove saved session\n"
         ),
     )
@@ -2128,14 +1944,6 @@ def build_parser() -> argparse.ArgumentParser:
     recovery.add_argument("--export-profile", nargs="?", const="@auto", metavar="FILE", help="bundle config + session for another PC (default: ./tmedia-profile-<date>.tar.gz)")
     recovery.add_argument("--import-profile", metavar="FILE", help="restore a profile: ZERO new login")
     recovery.add_argument("--doctor", action="store_true", help="offline check of credentials, session and Telegram Desktop")
-
-    accounts = parser.add_argument_group("accounts (v1.2: one API pair, every login)")
-    accounts.add_argument("--account", metavar="NAME", help="pin a registered account (see --list-accounts)")
-    accounts.add_argument("--session", metavar="PATH", help="use/pin a specific Telethon .session for this run")
-    accounts.add_argument("--login-account", nargs="?", const="@auto", metavar="NAME", help="log in another Telegram account using the same saved API")
-    accounts.add_argument("--add-account", metavar="NAME", help="register an authorised .session file as a named account")
-    accounts.add_argument("--list-accounts", action="store_true", help="offline list of usable accounts")
-    accounts.add_argument("--single-account", action="store_true", help="do not fall back to other accounts")
 
     parser.add_argument("--logout", action="store_true", help="delete the local session and credentials")
     parser.add_argument("--no-banner", action="store_true", help="suppress the ASCII banner")
@@ -2175,54 +1983,29 @@ async def run(args) -> int:
     if session_note:
         console.print(Text("[*] Session: {0}".format(session_note), style="dim green"))
 
-    added = auto_register_sessions()
-    if added:
-        console.print(Text(
-            "[*] Registered {0} other logged-in account(s) - no login code needed.".format(added),
-            style="dim green"))
-
-    accounts = resolve_account_choice(args)
-    single = bool(args.single_account or os.environ.get("TMEDIA_SINGLE_ACCOUNT"))
-    if single:
-        accounts = accounts[:1]
-    if not accounts:
-        raise TMediaError("No authorised Telegram session found. Run 'tmedia' once, or import a profile.")
-    accounts[0] = Account(accounts[0].label, accounts[0].path, True)
-
-    try_all = len(accounts) > 1
-    pool = AccountPool(creds, accounts, try_all=try_all)
     console.print(Text("[*] Connecting to Telegram…", style="dim"))
-    client = await pool.primary()
+    client = await open_client(creds)
     try:
         me = await client.get_me()
         who = "@" + me.username if getattr(me, "username", None) else (getattr(me, "first_name", None) or str(me.id))
         status = Text()
         status.append("  ●  Connected as ", style="green")
         status.append(who, style="bold white")
-        status.append("  (account: ", style="dim")
-        status.append(accounts[0].label, style="bold white")
-        status.append(")\n  Session:   ", style="dim")
-        status.append(str(accounts[0].path), style="dim")
-        status.append("\n  Accounts:  ", style="dim")
-        if try_all:
-            accounts_note = "{0} available - private posts auto-fallback".format(len(accounts))
-        elif single:
-            accounts_note = "{0} available (single-account mode)".format(len(accounts))
-        else:
-            accounts_note = "1 available (add another with: tmedia --login-account)"
-        status.append(accounts_note, style="dim")
+        status.append("\n  Session:   ", style="dim")
+        status.append(str(SESSION_FILE), style="dim")
         status.append("\n  Downloads: ", style="dim")
         status.append(str(opts.output), style="dim")
         console.print(Panel(status, title="Session", border_style="green", title_align="left"))
 
         if args.link:
-            await direct_mode(pool, opts, url=args.link)
+            await direct_mode(client, opts, url=args.link)
         elif args.batch:
-            await batch_mode(pool, opts, batch_file=Path(args.batch))
+            await batch_mode(client, opts, batch_file=Path(args.batch))
         else:
-            await menu_loop(pool, opts)
+            await menu_loop(client, opts)
     finally:
-        await pool.aclose()
+        await client.disconnect()
+        harden_session_permissions()
     return 0
 
 
@@ -2234,12 +2017,6 @@ def main() -> int:
             return import_profile(Path(args.import_profile))
         if args.export_profile is not None:
             return export_profile(None if args.export_profile == "@auto" else Path(args.export_profile))
-        if args.list_accounts:
-            return list_accounts()
-        if args.add_account:
-            return add_account(args.add_account, Path(args.session) if args.session else None)
-        if args.login_account is not None:
-            return asyncio.run(login_account(args))
         if args.doctor:
             return doctor()
         if args.logout:

@@ -13,9 +13,9 @@
 
 **Telegram media downloader for the terminal — exact original files, zero fuss.**
 
-![Python](https://img.shields.io/badge/python-3.8%2B-blue) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20Termux-lightgrey) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/release-v1.2.1-cyan)
+![Python](https://img.shields.io/badge/python-3.8%2B-blue) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20Termux-lightgrey) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/release-v1.3.0-cyan)
 
-[Features](#features) · [Zero-login setup](#zero-login-setup) · [Universal access](#universal-access-v12--one-api-pair-every-logged-in-account) · [Install](#install) · [Usage](#usage) · [CLI](#cli-reference) · [Security](#security--privacy) · [Contributing](#contributing)
+[Features](#features) · [Zero-login setup](#zero-login-setup) · [Deep single-account detection](#deep-single-account-detection-v13) · [Install](#install) · [Usage](#usage) · [CLI](#cli-reference) · [Security](#security--privacy) · [Contributing](#contributing)
 
 </div>
 
@@ -42,12 +42,12 @@ every machine you own.
 | 🧭 **Compact `>` guide** | Only when nothing can be recovered; 7 short lines instead of a wall of text. |
 | ⚡ **Async + parallel** | Up to `--workers` concurrent 256 KiB MTProto chunk streams, with automatic byte-verified fallback. |
 | 🎯 **Exact fidelity** | `DocumentAttributeFilename` verbatim, raw byte stream, message date as `mtime`, atomic commit. |
-| 🔗 **Public + private** | `t.me/user/123` and `t.me/c/…/…` (incl. forum-topic links) → `-100…` with dialog-cache recovery. |
+| 🔗 **Public + private** | `t.me/user/123`, `t.me/s/user/123`, `t.me/c/…/…`, and `tg://` deep links. |
 | 🖥️ **Beautiful CLI** | [Rich](https://github.com/Textualize/rich) banner, panels, speed / ETA / size bars, overall batch tracker. |
 | 📂 **Batch mode** | `zenity` file picker with a guaranteed headless fallback; one bad link never aborts the batch. |
 | 🛡️ **Human errors** | Invalid URLs, non-member channels, deleted posts, `FloodWait`, network drops → one calm line each. |
 | 🧩 **Cross-platform** | Ubuntu/BackBox installer, Windows PowerShell setup, Termux setup. |
-| 🧠 **Universal access** | ONE API pair + every authorised account; pin one with `--account`, auto-fallback when a private post is invisible. |
+| 🧠 **Deep detection** | Single-account MTProto resolver: folders, archived + saved dialogs, Saved Messages forwards, `?comment=` groups, album anchors & web media. |
 
 ---
 
@@ -136,49 +136,32 @@ A small `>` guide appears inline — no full-screen panel, no confusion:
 
 ---
 
-## Universal access (v1.2) — one API pair, every logged-in account
+## Deep single-account detection (v1.3)
 
-> **The problem:** a private post link failed because the session tmedia picked
-> belonged to a *different* Telegram account. Telegram only shows private
-> channel posts to members, so no client can bypass that — but tmedia can use
-> the account that actually has access.
+`tmedia` keeps one clean logged-in session (`~/.config/tmedia/session.session`)
+and resolves everything that single account can legitimately reach:
 
-`api_id` / `api_hash` belong to the **app**, not to an account; the account is
-stored in the `.session`. tmedia therefore uses **one API pair** and keeps
-every authorised session it finds:
+1. **Link normalization**: `t.me/<user>/<id>`, `t.me/s/<user>/<id>`,
+   `t.me/c/<id>/<id>`, forum topic `/c/<id>/<topic>/<id>`,
+   `tg://resolve?domain=...&post=...`, and `tg://privatepost?channel=...&post=...`.
+2. **Private peer recovery**: local cache (`-100…`, `PeerChannel`, `PeerChat`),
+   `channels.GetChannels(InputChannel(id, 0))`, `messages.GetChats`, custom
+   dialog folders (`GetDialogFilters`), active + archived (`folder=1`) dialogs,
+   and saved/monoforum dialogs (`GetSavedDialogs`).
+3. **Saved Messages fallback**: if a private `/c/` channel post is inaccessible
+   directly, scans Saved Messages (`'me'`) for a forwarded copy matching that
+   channel + message ID.
+4. **Discussion & media inspection**: resolves `?comment=<id>` inside linked
+   discussion supergroups, falls back to sibling items when an album's linked
+   caption post (`grouped_id`) has no file itself, and extracts documents/photos
+   from `MessageMediaWebPage`, `MessageMediaGame`, and unlocked media.
 
-```
-  tmedia -l <link>
-       │
-       ├─ 1. pinned account (--account / --session / active_account) ───✔ done
-       ├─ 2. Telegram: "not a member / not visible" → try account #2 ───✔ done
-       ├─ 3. ... up to 8 discovered accounts, connected lazily
-       └─ 4. nobody can see it → clean "join the channel" message
-```
-
-```bash
-tmedia --list-accounts                                  # which logins exist (offline)
-tmedia --login-account [work]                           # log in another account (SAME API)
-tmedia --add-account work --session ~/work.session      # or reuse an existing .session
-tmedia --account work -l https://t.me/c/1234567890/42  # pin the account that can see it
-tmedia -l <link>                                        # default: auto-fallback
-tmedia --single-account -l <link>                       # never switch accounts
-```
-
-* Sessions live in `~/.config/tmedia/accounts/` (dir `0700`, files `0600`);
-  duplicates are detected by content hash and originals are never modified.
-* Only genuine access errors trigger a switch — a broken download is reported,
-  never silently retried on another account. Batch mode still continues.
-* Private links now also try `PeerChannel(...)`, `channels.GetChannels(InputChannel(..., 0))`,
-  `messages.GetChats`, and **both** active and archived (`folder=1`) dialogs, so a
-  **fresh** session can read `/c/` links immediately. Forum topics and
-  `?comment=<id>` replies are parsed and resolved best effort.
-* `--doctor` and `--session` panel show the active account and how many
-  fallbacks are available.
-
-> Telegram **protected content** (`noforwards`) and channels none of your
-> accounts joined remain inaccessible — that is a server-side rule, not a
-> tmedia limitation.
+> **Honest Telegram server boundary.** If your logged-in account is **not** a
+> member of a private `/c/` channel (and has not forwarded that post to Saved
+> Messages), Telegram's servers refuse to return the channel's `access_hash` or
+> post data (`CHANNEL_PRIVATE`). No single-account MTProto client can bypass
+> server-side membership checks. Join the channel in Telegram with that account
+> (or forward the post to Saved Messages) and retry.
 
 ---
 
@@ -201,7 +184,7 @@ temp files, the pip cache and the installer itself.
 
 > Keep a copy: `cp install_tmedia.sh ~/install_tmedia.sh && sudo bash ~/install_tmedia.sh`
 
-### Linux — upgrade an already-installed v1.0.x / v1.1.x (your case)
+### Linux — upgrade an already-installed v1.0.x – v1.2.x (your case)
 
 ```bash
 chmod +x upgrade_tmedia.sh
@@ -279,20 +262,13 @@ and the rest still download.
 | `--api-id`, `--api-hash`, `--phone` | — | Set/save credentials non-interactively |
 | `--export-profile [FILE]` | `./tmedia-profile-<date>.tar.gz` | Bundle login for another PC |
 | `--import-profile FILE` | — | Restore login with zero new code |
-| `--doctor` | — | Offline credentials / session / accounts / Desktop check |
-| `--account NAME` | auto | Pin a registered account for this run |
-| `--session PATH` | — | Use/pin a specific Telethon `.session` |
-| `--login-account [NAME]` | auto | Log in another account using the SAME saved API |
-| `--add-account NAME` | — | Register an existing `.session` (use with `--session`) |
-| `--list-accounts` | — | Offline list of usable accounts |
-| `--single-account` | off | Never fall back to other accounts |
+| `--doctor` | — | Offline credentials, session and Telegram Desktop check |
 | `--logout` | — | Delete local session + credentials |
 | `--no-banner` | off | Suppress ASCII banner |
 | `-V, --version` | — | Print version |
 
 Environment: `TMEDIA_CONFIG_DIR`, `TMEDIA_DOWNLOAD_DIR`, `TMEDIA_API_ID`,
-`TMEDIA_API_HASH`, `TMEDIA_PHONE` (+ aliases listed above),
-`TMEDIA_SESSION`, `TMEDIA_ACCOUNT`, `TMEDIA_SINGLE_ACCOUNT`.
+`TMEDIA_API_HASH`, `TMEDIA_PHONE` (+ aliases listed above).
 
 ---
 
@@ -301,21 +277,26 @@ Environment: `TMEDIA_CONFIG_DIR`, `TMEDIA_DOWNLOAD_DIR`, `TMEDIA_API_ID`,
 | Link | Result |
 |---|---|
 | `https://t.me/durov/123` | Public post |
+| `https://t.me/s/durov/123` | Public web-preview post |
 | `t.me/durov/123?single` | Public post (scheme optional) |
 | `https://t.me/c/1234567890/42` | Private / restricted post |
 | `https://t.me/c/1234567890/12/987` | Post inside a forum topic |
 | `https://telegram.me/name/9` | Legacy host aliases |
 | `https://t.me/c/1234567890/42?thread=12` | Thread / topic hint |
-| `https://t.me/durov/123?comment=45` | Discussion reply (best effort) |
+| `https://t.me/durov/123?comment=45` | Discussion reply (incl. linked supergroups) |
+| `tg://resolve?domain=durov&post=123` | Desktop/mobile deep link (public) |
+| `tg://privatepost?channel=1234567890&post=42` | Desktop/mobile deep link (private) |
 
-Private `/c/` links become the MTProto id `-100…`; tmedia retries with
-`PeerChannel(...)`, `channels.GetChannels` and a warmed dialog cache, then
-tries the other logged-in accounts. **At least one of your accounts must be
-a member** — this is not an access-control bypass. See below.
+Private `/c/` links become the MTProto id `-100…`; tmedia resolves them across
+`PeerChannel`, `channels.GetChannels`, `messages.GetChats`, custom dialog
+folders, active + archived dialogs, saved/monoforum dialogs, and forwarded
+copies in Saved Messages. **Your logged-in account must be a member** (or have
+the post forwarded in Saved Messages) — this is a Telegram server rule.
 
-Not supported: invite links (`t.me/+…`, `joinchat`), stories (`/s/…`),
-album siblings (only the linked message is fetched). `?comment=` replies are
-resolved best effort; if the reply cannot be found the parent post is used.
+Not supported: invite links (`t.me/+…`, `joinchat`), stories (`t.me/<user>/s/…`),
+and external webpage URLs without embedded Telegram files. If a linked album
+anchor (`grouped_id`) carries only text, tmedia automatically picks the first
+media neighbour in that album.
 
 ---
 
@@ -370,7 +351,7 @@ tmedia/
 │   └── setup_termux.sh
 ├── examples/links.example.txt
 ├── tests/
-│   ├── test_v12.py               accounts / fallback / resolution
+│   ├── test_v13.py               single-account deep resolution & zero-login
 │   └── test_engine.py            bytes / batch / menu regression
 ├── scripts/publish_github.sh     one-command public repo publish (gh CLI)
 └── .github/workflows/ci.yml      syntax + sync + two offline test suites
@@ -378,7 +359,7 @@ tmedia/
 
 The two shell scripts embed `src/tmedia.py` verbatim; CI fails if they drift
 out of sync. CI also runs `bash -n`, `ast.parse`, `--version`, `--help`,
-`tests/test_v12.py` and `tests/test_engine.py` (no Telegram account needed).
+`tests/test_v13.py` and `tests/test_engine.py` (no Telegram account needed).
 
 ### Publish to GitHub (public)
 

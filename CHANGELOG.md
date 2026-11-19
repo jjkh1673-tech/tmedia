@@ -4,6 +4,39 @@ All notable changes to tmedia are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [1.3.0] — 2026-11-19
+
+### Added — deep single-account link & media detection
+- Single-account multi-stage link resolver (`resolve_private_chat` +
+  `resolve_message`): resolves posts using your **one** logged-in Telegram
+  session across local entity cache (`-100...`, `PeerChannel`, `PeerChat`),
+  `channels.GetChannels([InputChannel(id, 0)])`, `messages.GetChats`,
+  custom dialog folders (`messages.GetDialogFilters`), active + archived
+  (`folder=1`) dialogs, saved/monoforum dialogs (`messages.GetSavedDialogs`),
+  and left-channel diagnostics (`channels.GetLeftChannels`).
+- **Saved Messages forward recovery** (`recover_saved_forward`): if a private
+  `/c/` post cannot be fetched directly, checks Saved Messages (`'me'`) for a
+  forwarded copy matching `(channel_id, message_id)` (`fwd_from.from_id` or
+  `saved_from_peer`) and downloads the exact media cleanly.
+- Expanded link parsing: `https://t.me/s/<user>/<id>` (public web-preview post
+  URLs), `tg://resolve?domain=...&post=...`, and
+  `tg://privatepost?channel=...&post=...` (while keeping story links
+  `t.me/<user>/s/<id>` rejected).
+- Linked discussion supergroup `?comment=<id>` resolution via
+  `GetDiscussionMessageRequest` + album caption-anchor neighbour fallback
+  (`grouped_id` when the linked message has `file is None`).
+- Expanded media inspection (`MessageMediaWebPage` photos/documents,
+  `MessageMediaGame`, unlocked `MessageMediaPaidMedia`, and clear
+  non-downloadable/protected-content diagnostics including
+  `ChatForwardsRestrictedError`).
+
+### Changed
+- Streamlined back to a clean **single-account** CLI (`~/.config/tmedia/session.session`)
+  with zero multi-account prompts or flags (`--login-account`,
+  `--add-account`, `--list-accounts`, `--account`, `--single-account` removed).
+- `tests/test_v13.py` verifies all single-account deep resolution paths, media
+  extraction, zero-login recovery, and profile archive safety offline.
+
 ## [1.2.1] — 2026-11-19
 
 ### Added
