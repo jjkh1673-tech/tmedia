@@ -4,6 +4,16 @@ All notable changes to tmedia are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [1.4.1] — 2026-11-19
+
+### Changed
+- Text-only downloads (`-t / --text` and Main Menu `[3]`) now save as **`.md`
+  (Markdown) by default** (`--text-format` defaults to `md`, with `txt` and
+  `plain` still available optionally).
+- Uses standard CommonMark `*italic*` (instead of `__italic__`, which renders as
+  bold in CommonMark/GitHub/Obsidian) so `.md` files render identically to the
+  Telegram post.
+
 ## [1.4.0] — 2026-11-19
 
 ### Added — text-only download with exact formatting & context naming

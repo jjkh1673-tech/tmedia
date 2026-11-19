@@ -19,9 +19,9 @@ Design goals
   existing authorised Telethon session anywhere on the machine is reused.
   `--export-profile` / `--import-profile` move a login between PCs with no
   new code. Only if nothing is recoverable is a compact `>` guide shown.
-* Text-only + exact formatting (v1.4): `-t / --text` (and Main Menu `[3]`)
-  saves text posts with exact layout & formatting preserved and names the file
-  from the text's detected topic/context.
+* Text-only Markdown + exact formatting (v1.4.1): `-t / --text` (and Main Menu `[3]`)
+  saves text posts as formatted `.md` files with exact layout & formatting
+  preserved, automatically named from the text's detected topic/context.
 * Deep single-account detection (v1.3): your ONE logged-in session resolves
   public posts, t.me/s/ previews, tg:// deep links, private /c/ channels
   (across cache, folders, active + archived dialogs, and forwarded copies in
@@ -70,7 +70,7 @@ from pathlib import Path
 from typing import Optional, Sequence, Union
 from urllib.parse import parse_qs, unquote, urlparse
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 APP_NAME = "tmedia"
 
 # ---------------------------------------------------------------------------
@@ -1488,7 +1488,7 @@ def format_telegram_text(raw: str, entities=None) -> str:
 
     inline_map = {
         types.MessageEntityBold: "**",
-        types.MessageEntityItalic: "__",
+        types.MessageEntityItalic: "*",
         types.MessageEntityStrike: "~~",
         types.MessageEntitySpoiler: "||",
     }
@@ -1643,7 +1643,7 @@ def suggest_text_filename(
     entities=None,
     message_id: int = 1,
     date: Optional[datetime] = None,
-    ext: str = ".txt",
+    ext: str = ".md",
 ) -> str:
     """Derive a clean, descriptive filename from the text's topic/context."""
     ext = ext if ext.startswith(".") else "." + ext
@@ -1743,7 +1743,7 @@ async def resolve_album_text(client: TelegramClient, entity, message, link: Tele
     return message
 
 
-def inspect_text(message, link: TelegramLink, text_format: str = "txt") -> TextInfo:
+def inspect_text(message, link: TelegramLink, text_format: str = "md") -> TextInfo:
     """Format message text and compute its context-aware output filename."""
     raw, entities = extract_post_text(message)
     if not raw or not raw.strip():
@@ -1755,8 +1755,8 @@ def inspect_text(message, link: TelegramLink, text_format: str = "txt") -> TextI
         style_summary = "raw plain text (verbatim)"
     else:
         content = format_telegram_text(raw, entities)
-        ext = ".md" if text_format == "md" else ".txt"
-        style_summary = "exact layout + Telegram formatting" if entities else "exact layout (verbatim)"
+        ext = ".txt" if text_format == "txt" else ".md"
+        style_summary = "exact Markdown (.md) + Telegram formatting" if ext == ".md" else "formatted plain (.txt)"
 
     if not content.endswith("\n"):
         content += "\n"
@@ -1800,7 +1800,7 @@ class Options:
     skip_existing: bool
     interactive: bool
     text_only: bool = False
-    text_format: str = "txt"
+    text_format: str = "md"
     in_batch: bool = False
 
 
@@ -1972,13 +1972,13 @@ async def download_once(client, link: TelegramLink, opts: Options, reporter) -> 
             if opts.interactive and not opts.in_batch:
                 if _ask_confirm(
                     reporter,
-                    "[bold cyan]Post #{0} has text only (no media). Download formatted text?[/]".format(link.message_id),
+                    "[bold cyan]Post #{0} has text only (no media). Download formatted Markdown (.md)?[/]".format(link.message_id),
                     default=True,
                 ):
                     tinfo = inspect_text(message, link, opts.text_format)
                     return save_text_post(tinfo, link, opts, reporter)
             raise TMediaError(
-                "Message #{0} contains text only (no media). Use --text / -t (or Menu [3]) to download the formatted text.".format(
+                "Message #{0} contains text only (no media). Use --text / -t (or Menu [3]) to download as formatted .md.".format(
                     link.message_id
                 )
             )
@@ -2321,7 +2321,7 @@ async def menu_loop(client, opts: Options) -> None:
         menu.append("  [2] ", style="bold cyan")
         menu.append("Download Media from a Text File (Batch Mode)\n", style="white")
         menu.append("  [3] ", style="bold cyan")
-        menu.append("Download Text Only (Preserve Exact Formatting)\n", style="white")
+        menu.append("Download Text Only (Formatted .md File)\n", style="white")
         menu.append("  [0] ", style="dim cyan")
         menu.append("Exit\n", style="dim")
         console.print(Panel(menu, title="Main Menu", border_style="cyan", title_align="left"))
@@ -2355,7 +2355,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  tmedia                                   interactive menu\n"
             "  tmedia -l https://t.me/c/1234567890/42  one private-channel post\n"
-            "  tmedia -t -l https://t.me/channel/123   text only, exact format & context name\n"
+            "  tmedia -t -l https://t.me/channel/123   text only as .md (exact format & context name)\n"
             "  tmedia -b ~/links.txt                   batch (no GUI picker)\n"
             "  tmedia -o ~/Videos -j 3                 3 concurrent batch links\n"
             "  tmedia --doctor                         offline credential/session check\n"
@@ -2372,8 +2372,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-o", "--output", metavar="DIR", default=None, help="destination directory (default: $TMEDIA_DOWNLOAD_DIR or ~/Downloads)")
     parser.add_argument("-j", "--jobs", type=int, default=1, metavar="N", help="concurrent links in batch mode (default: 1 = sequential)")
     parser.add_argument("-w", "--workers", type=int, default=DEFAULT_WORKERS, metavar="N", help="parallel connections per large file (default: 4)")
-    parser.add_argument("-t", "--text", action="store_true", help="download post text only (preserves exact formatting; context-named file)")
-    parser.add_argument("--text-format", choices=("txt", "md", "plain"), default="txt", help="style for text downloads: txt (formatted), md, or plain raw text")
+    parser.add_argument("-t", "--text", action="store_true", help="download post text only as formatted .md (context-named file)")
+    parser.add_argument("--text-format", choices=("md", "txt", "plain"), default="md", help="output format for text downloads: md (default formatted Markdown), txt, or plain raw text")
     parser.add_argument("--no-parallel", action="store_true", help="always use Telethon's single-stream downloader")
     collision = parser.add_mutually_exclusive_group()
     collision.add_argument("--overwrite", action="store_true", help="always overwrite an existing file")
@@ -2414,7 +2414,7 @@ def build_options(args) -> Options:
         skip_existing=bool(args.skip_existing),
         interactive=not (args.link or args.batch),
         text_only=bool(getattr(args, "text", False)),
-        text_format=getattr(args, "text_format", "txt") or "txt",
+        text_format=getattr(args, "text_format", "md") or "md",
     )
 
 

@@ -91,7 +91,7 @@ def opts(**overrides):
 
 # ---------------------------------------------------------------------------
 print("A) version, pure single-account CLI, rich link normalization, clean errors")
-ok(m.__version__ == "1.4.0", "version is 1.4.0")
+ok(m.__version__ == "1.4.1", "version is 1.4.1")
 
 parser = m.build_parser()
 opt_names = {opt for action in parser._actions for opt in action.option_strings}
@@ -443,24 +443,24 @@ ents_post = [
 
 formatted = m.format_telegram_text(raw_post, ents_post)
 ok("**Ubuntu Server Hardening Checklist**" in formatted, "bold heading trimmed cleanly off trailing newline")
-ok("**bold __italic__**" in formatted, "nested bold+italic closes in valid order around emojis")
+ok("**bold *italic***" in formatted, "nested bold+italic uses CommonMark *italic* and closes cleanly around emojis")
 ok("> Quote line 1\n> Quote line 2" in formatted, "multi-line blockquote preserved")
 ok("```bash\nsudo ufw enable\n```" in formatted, "fenced code block + language preserved")
 ok("[Official docs](https://ubuntu.com/docs)" in formatted, "embedded hyperlink preserved")
 
-# Context filename checks
+# Context filename checks (default .md!)
 ok(
-    m.suggest_text_filename(raw_post, ents_post, 50, STAMP_TXT) == "Ubuntu Server Hardening Checklist.txt",
-    "context naming skips dividers/@mentions/#tags and identifies heading",
+    m.suggest_text_filename(raw_post, ents_post, 50, STAMP_TXT) == "Ubuntu Server Hardening Checklist.md",
+    "context naming skips dividers/@mentions/#tags and identifies heading (.md default)",
 )
 bn_post = "📌 আজকে আমরা শিখবো কীভাবে Linux সার্ভারে Firewall সেটআপ করতে হয়\n\nপ্রথমে..."
 bn_name = m.suggest_text_filename(bn_post, None, 51, STAMP_TXT)
-ok(bn_name.startswith("আজকে আমরা শিখবো") and bn_name.endswith(".txt"), "Bengali context title preserved safely")
+ok(bn_name.startswith("আজকে আমরা শিখবো") and bn_name.endswith(".md"), "Bengali context title preserved safely (.md)")
 code_post = "import socket\n\ndef scan_ports(host):\n    return []"
 ok(
     m.suggest_text_filename(code_post, [m.types.MessageEntityPre(0, len(code_post), language="python")], 52, STAMP_TXT)
-    == "python scan_ports snippet.txt",
-    "code-only post named from language + symbol",
+    == "python scan_ports snippet.md",
+    "code-only post named from language + symbol (.md)",
 )
 
 
@@ -481,16 +481,17 @@ msg_obj = SimpleNamespace(
     message=raw_post, raw_text=raw_post, entities=ents_post, web_preview=None,
 )
 rep_txt = Reporter()
-res_txt = run(m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=True), rep_txt))
-ok(res_txt == "downloaded", "download_once(text_only=True) succeeded")
-saved_txt = DOWNLOADS / "Ubuntu Server Hardening Checklist.txt"
-ok(saved_txt.is_file(), "context-named .txt file created")
-ok(saved_txt.read_text(encoding="utf-8") == formatted + "\n", "saved content matches exact formatted text")
-ok(int(saved_txt.stat().st_mtime) == int(STAMP_TXT.timestamp()), "message timestamp restored as mtime")
+res_md = run(m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=True), rep_txt))
+ok(res_md == "downloaded", "download_once(text_only=True) defaults to .md")
+saved_md = DOWNLOADS / "Ubuntu Server Hardening Checklist.md"
+ok(saved_md.is_file(), "context-named .md file created by default")
+ok(saved_md.read_text(encoding="utf-8") == formatted + "\n", "saved .md matches exact formatted Markdown")
+ok(int(saved_md.stat().st_mtime) == int(STAMP_TXT.timestamp()), "message timestamp restored as mtime")
 
-# --text-format plain and md
-res_md = run(m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=True, text_format="md"), rep_txt))
-ok(res_md == "downloaded" and (DOWNLOADS / "Ubuntu Server Hardening Checklist.md").is_file(), "--text-format md writes .md")
+# --text-format txt and plain
+res_txt_fmt = run(m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=True, text_format="txt"), rep_txt))
+saved_txt = DOWNLOADS / "Ubuntu Server Hardening Checklist.txt"
+ok(res_txt_fmt == "downloaded" and saved_txt.is_file(), "--text-format txt writes .txt")
 saved_txt.unlink()
 res_plain = run(m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=True, text_format="plain"), rep_txt))
 ok(res_plain == "downloaded" and saved_txt.read_text(encoding="utf-8") == raw_post + "\n", "--text-format plain writes verbatim raw_text")
@@ -502,15 +503,15 @@ try:
 except m.TMediaError as exc:
     ok("--text" in str(exc) and "Menu [3]" in str(exc), "clear -t / Menu [3] tip on text-only post in media mode")
 
-# Interactive media mode prompts and saves text when confirmed
-saved_txt.unlink()
+# Interactive media mode prompts and saves .md when confirmed
+saved_md.unlink()
 orig_confirm = m.Confirm.ask
 m.Confirm.ask = lambda *a, **kw: True
 try:
     res_interactive = run(
         m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=False, interactive=True), rep_txt)
     )
-    ok(res_interactive == "downloaded" and saved_txt.is_file(), "interactive media mode saves text when user confirms")
+    ok(res_interactive == "downloaded" and saved_md.is_file(), "interactive media mode saves .md when user confirms")
 finally:
     m.Confirm.ask = orig_confirm
 

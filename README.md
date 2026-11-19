@@ -13,7 +13,7 @@
 
 **Telegram media downloader for the terminal — exact original files, zero fuss.**
 
-![Python](https://img.shields.io/badge/python-3.8%2B-blue) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20Termux-lightgrey) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/release-v1.4.0-cyan)
+![Python](https://img.shields.io/badge/python-3.8%2B-blue) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20Termux-lightgrey) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/release-v1.4.1-cyan)
 
 [Features](#features) · [Zero-login setup](#zero-login-setup) · [Deep single-account detection](#deep-single-account-detection-v13) · [Install](#install) · [Usage](#usage) · [CLI](#cli-reference) · [Security](#security--privacy) · [Contributing](#contributing)
 
@@ -43,7 +43,7 @@ every machine you own.
 | ⚡ **Async + parallel** | Up to `--workers` concurrent 256 KiB MTProto chunk streams, with automatic byte-verified fallback. |
 | 🎯 **Exact fidelity** | `DocumentAttributeFilename` verbatim, raw byte stream, message date as `mtime`, atomic commit. |
 | 🔗 **Public + private** | `t.me/user/123`, `t.me/s/user/123`, `t.me/c/…/…`, and `tg://` deep links. |
-| 📝 **Text-only + context** | `-t / --text` & Menu `[3]` save text with exact formatting & context-based filename. |
+| 📝 **Text-only as `.md`** | `-t / --text` & Menu `[3]` save text as formatted `.md` with context-based filename. |
 | 🖥️ **Beautiful CLI** | [Rich](https://github.com/Textualize/rich) banner, panels, speed / ETA / size bars, overall batch tracker. |
 | 📂 **Batch mode** | `zenity` file picker with a guaranteed headless fallback; one bad link never aborts the batch. |
 | 🛡️ **Human errors** | Invalid URLs, non-member channels, deleted posts, `FloodWait`, network drops → one calm line each. |
@@ -230,7 +230,7 @@ downloads at `~/storage/downloads` (falls back to `~/Downloads`).
 ╭─ Main Menu ───────────────────────────────────────────────────╮
 │   [1] Download Media via Direct Link                          │
 │   [2] Download Media from a Text File (Batch Mode)            │
-│   [3] Download Text Only (Preserve Exact Formatting)          │
+│   [3] Download Text Only (Formatted .md File)                   │
 │   [0] Exit                                                    │
 ╰───────────────────────────────────────────────────────────────╯
 ```
@@ -238,8 +238,8 @@ downloads at `~/storage/downloads` (falls back to `~/Downloads`).
 ```bash
 tmedia                                          # interactive menu
 tmedia -l https://t.me/c/1234567890/42          # one private-channel post
-tmedia -t -l https://t.me/durov/123             # text only, exact format & context name
-tmedia -t -b ~/links.txt --text-format md       # batch text export as Markdown
+tmedia -t -l https://t.me/durov/123             # text only as .md (exact format & context name)
+tmedia -t -b ~/links.txt --text-format plain    # batch text export as raw plain .txt
 tmedia -b ~/links.txt                           # batch, no GUI picker
 tmedia -b ~/links.txt -j 3                      # 3 concurrent links
 tmedia -o ~/Videos -w 8                         # custom dir, 8 chunk workers
@@ -261,8 +261,8 @@ and the rest still download.
 | `-o, --output DIR` | `$TMEDIA_DOWNLOAD_DIR` or `~/Downloads` | Destination |
 | `-j, --jobs N` | `1` | Concurrent links in batch (`1` = sequential) |
 | `-w, --workers N` | `4` | Parallel chunk streams per large file |
-| `-t, --text` | off | Save post text only (exact formatting + context-named file) |
-| `--text-format FMT` | `txt` | Output format for `--text`: `txt`, `md`, or `plain` (raw text) |
+| `-t, --text` | off | Save post text only as formatted `.md` (context-named file) |
+| `--text-format FMT` | `md` | Output format for `--text`: `md` (default), `txt`, or `plain` (raw text) |
 | `--no-parallel` | off | Always use Telethon's single-stream downloader |
 | `--overwrite` / `--skip-existing` | ask / skip | Collision policy (never auto-renames) |
 | `--api-id`, `--api-hash`, `--phone` | — | Set/save credentials non-interactively |
