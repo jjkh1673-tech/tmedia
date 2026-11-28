@@ -5,8 +5,8 @@
 
 .DESCRIPTION
     Creates %LOCALAPPDATA%\tmedia\{venv,tmedia.py,tmedia.cmd}, installs
-    Telethon / rich / cryptg into an isolated venv, and adds the folder to the
-    user PATH so `tmedia` works from any terminal.
+    Telethon / rich / yt-dlp / cryptg into an isolated venv, and adds the
+    folder to the user PATH so `tmedia` works from any terminal.
 
     Windows has no zenity and no os.pwrite: tmedia automatically uses the
     terminal file-picker fallback and Telethon's download_media() path.
@@ -77,12 +77,15 @@ if (Test-Path -LiteralPath $PythonExe) {
 }
 
 # ---------------------------------------------------------------- deps
-Write-Step 'Installing Python dependencies (Telethon, rich, cryptg) ...'
-& $PythonExe -m pip install --quiet --no-input --disable-pip-version-check "Telethon>=1.36,<2" "rich>=13,<15"
-if ($LASTEXITCODE -ne 0) { Stop-WithError 'Could not install Telethon / rich (check your network).' }
+Write-Step 'Installing Python dependencies (Telethon, rich, yt-dlp, cryptg) ...'
+& $PythonExe -m pip install --quiet --no-input --disable-pip-version-check "Telethon>=1.36,<2" "rich>=13,<15" "yt-dlp"
+if ($LASTEXITCODE -ne 0) { Stop-WithError 'Could not install Telethon / rich / yt-dlp (check your network).' }
 & $PythonExe -m pip install --quiet --no-input --disable-pip-version-check "cryptg>=0.4"
 if ($LASTEXITCODE -ne 0) {
     Write-Host '    [i] cryptg wheel unavailable (optional accelerator) - continuing' -ForegroundColor Yellow
+}
+if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+    Write-Host '    [i] Optional: install ffmpeg (winget install Gyan.FFmpeg) for MP3 & 1080p+ video merge.' -ForegroundColor Yellow
 }
 
 # ---------------------------------------------------------------- source

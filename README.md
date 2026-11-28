@@ -13,9 +13,9 @@
 
 **Telegram media downloader for the terminal — exact original files, zero fuss.**
 
-![Python](https://img.shields.io/badge/python-3.8%2B-blue) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20Termux-lightgrey) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/release-v1.4.1-cyan)
+![Python](https://img.shields.io/badge/python-3.8%2B-blue) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20Termux-lightgrey) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/release-v1.5.0-cyan)
 
-[Features](#features) · [Zero-login setup](#zero-login-setup) · [Deep single-account detection](#deep-single-account-detection-v13) · [Install](#install) · [Usage](#usage) · [CLI](#cli-reference) · [Security](#security--privacy) · [Contributing](#contributing)
+[Features](#features) · [Universal Web Downloader](#universal-web-downloader-v15) · [Zero-login setup](#zero-login-setup) · [Deep single-account detection](#deep-single-account-detection-v13) · [Install](#install) · [Usage](#usage) · [CLI](#cli-reference) · [Security](#security--privacy) · [Contributing](#contributing)
 
 </div>
 
@@ -43,6 +43,7 @@ every machine you own.
 | ⚡ **Async + parallel** | Up to `--workers` concurrent 256 KiB MTProto chunk streams, with automatic byte-verified fallback. |
 | 🎯 **Exact fidelity** | `DocumentAttributeFilename` verbatim, raw byte stream, message date as `mtime`, atomic commit. |
 | 🔗 **Public + private** | `t.me/user/123`, `t.me/s/user/123`, `t.me/c/…/…`, and `tg://` deep links. |
+| 🌐 **Universal Web Downloader** | Menu `[4]` & `--web`: downloads PDFs/files directly, lists MP4 resolutions, offers **MP4 vs MP3**, and scans arbitrary webpages for embedded media (`yt-dlp` + HTTP + HTML parser). |
 | 📝 **Text-only as `.md`** | `-t / --text` & Menu `[3]` save text as formatted `.md` with context-based filename. |
 | 🖥️ **Beautiful CLI** | [Rich](https://github.com/Textualize/rich) banner, panels, speed / ETA / size bars, overall batch tracker. |
 | 📂 **Batch mode** | `zenity` file picker with a guaranteed headless fallback; one bad link never aborts the batch. |
@@ -178,14 +179,14 @@ tmedia
 
 The installer: escalates with `sudo`, detects `$SUDO_USER` (so `~` is **your**
 home, not `/root`), installs only missing `python3 / python3-venv / python3-pip
-/ zenity`, creates a PEP-668-safe venv at `/opt/tmedia/venv` with
-`Telethon / rich / cryptg`, embeds `src/tmedia.py` into `/opt/tmedia/tmedia.py`,
+/ zenity / ffmpeg`, creates a PEP-668-safe venv at `/opt/tmedia/venv` with
+`Telethon / rich / yt-dlp / cryptg`, embeds `src/tmedia.py` into `/opt/tmedia/tmedia.py`,
 and registers `/usr/local/bin/tmedia`. On success an `EXIT` trap removes all
 temp files, the pip cache and the installer itself.
 
 > Keep a copy: `cp install_tmedia.sh ~/install_tmedia.sh && sudo bash ~/install_tmedia.sh`
 
-### Linux — upgrade an already-installed v1.0.x – v1.2.x (your case)
+### Linux — upgrade an already-installed v1.0.x – v1.4.x (your case)
 
 ```bash
 chmod +x upgrade_tmedia.sh
@@ -227,17 +228,23 @@ downloads at `~/storage/downloads` (falls back to `~/Downloads`).
 ## Usage
 
 ```text
-╭─ Main Menu ───────────────────────────────────────────────────╮
-│   [1] Download Media via Direct Link                          │
-│   [2] Download Media from a Text File (Batch Mode)            │
-│   [3] Download Text Only (Formatted .md File)                   │
-│   [0] Exit                                                    │
-╰───────────────────────────────────────────────────────────────╯
+╭─ Main Menu ───────────────────────────────────────────────────────────╮
+│   [1] Download Media via Direct Link (Telegram)                       │
+│   [2] Download Media from a Text File (Batch Mode)                    │
+│   [3] Download Text Only (Formatted .md File)                         │
+│   [4] Download from Any Website / URL (Video, Audio, PDF, File)       │
+│   [0] Exit                                                            │
+╰───────────────────────────────────────────────────────────────────────╯
 ```
 
 ```bash
 tmedia                                          # interactive menu
+tmedia --web                                    # standalone Web Downloader menu (no Telegram login)
 tmedia -l https://t.me/c/1234567890/42          # one private-channel post
+tmedia -l https://youtu.be/VIDEO_ID             # any website/YouTube -> choose MP4 quality or MP3
+tmedia -l https://youtu.be/VIDEO_ID --mp3       # extract MP3 audio directly
+tmedia -l https://youtu.be/VIDEO_ID --mp4 -q 720  # 720p MP4 directly
+tmedia -l https://example.com/report.pdf        # direct PDF / ZIP / file download
 tmedia -t -l https://t.me/durov/123             # text only as .md (exact format & context name)
 tmedia -t -b ~/links.txt --text-format plain    # batch text export as raw plain .txt
 tmedia -b ~/links.txt                           # batch, no GUI picker
@@ -245,6 +252,18 @@ tmedia -b ~/links.txt -j 3                      # 3 concurrent links
 tmedia -o ~/Videos -w 8                         # custom dir, 8 chunk workers
 tmedia --doctor                                 # offline self-diagnosis
 ```
+
+---
+
+## Universal Web Downloader (v1.5)
+
+Any non-Telegram `http://` / `https://` URL (via Menu `[4]`, `--web`, or `-l <url>`) skips Telegram login completely and inspects the URL automatically:
+
+1. **Direct files (`.pdf`, `.zip`, docs, images, binaries)**: HTTP `HEAD` / `Range GET` reads `Content-Type`, `Content-Length`, and `Content-Disposition` filename, then streams atomically into `~/Downloads`.
+2. **Videos & streaming sites (YouTube, Facebook, Instagram, TikTok, Vimeo, direct `.mp4`, `.m3u8`)**: probes available streams via `yt-dlp`, displays a choice between **`[1] Video (MP4)`** and **`[2] Audio Only (MP3)`**, lists every supported resolution (`2160p 4K`, `1080p FullHD`, `720p HD`, `480p`, `360p`, etc.) with estimated sizes, and saves clean MP4 or MP3.
+3. **Arbitrary websites (like `ssvid.net`, `fsaved.com`, or pages embedding `<video>` / `<source>` / `og:video` / `.pdf`)**: scans the page HTML/JSON for embedded media and file links and lets you pick which resource(s) to download.
+
+> Tip: Install `ffmpeg` (done automatically by `install_tmedia.sh` / `upgrade_tmedia.sh`) for MP3 conversion and merging 1080p+ adaptive MP4 streams.
 
 Batch file (`examples/links.example.txt`): one link per line; blank lines and
 `#` comments are ignored, duplicates are skipped, invalid lines are reported
@@ -263,6 +282,9 @@ and the rest still download.
 | `-w, --workers N` | `4` | Parallel chunk streams per large file |
 | `-t, --text` | off | Save post text only as formatted `.md` (context-named file) |
 | `--text-format FMT` | `md` | Output format for `--text`: `md` (default), `txt`, or `plain` (raw text) |
+| `--web` | off | Standalone Web Downloader mode (never asks for Telegram login) |
+| `--mp4` / `--mp3` | ask | Download web video as MP4 or extract audio as MP3 without asking |
+| `-q, --quality Q` | best / ask | Preferred MP4 height (`2160`, `1080`, `720`, `480`, `360`, `best`) |
 | `--no-parallel` | off | Always use Telethon's single-stream downloader |
 | `--overwrite` / `--skip-existing` | ask / skip | Collision policy (never auto-renames) |
 | `--api-id`, `--api-hash`, `--phone` | — | Set/save credentials non-interactively |
@@ -299,10 +321,11 @@ folders, active + archived dialogs, saved/monoforum dialogs, and forwarded
 copies in Saved Messages. **Your logged-in account must be a member** (or have
 the post forwarded in Saved Messages) — this is a Telegram server rule.
 
-Not supported: invite links (`t.me/+…`, `joinchat`), stories (`t.me/<user>/s/…`),
-and external webpage URLs without embedded Telegram files. If a linked album
-anchor (`grouped_id`) carries only text, tmedia automatically picks the first
-media neighbour in that album.
+Not supported: invite links (`t.me/+…`, `joinchat`), and Telegram stories
+(`t.me/<user>/s/…`). Non-Telegram `http://` / `https://` URLs are handled
+automatically by the **Universal Web Downloader (v1.5)**! If a linked Telegram
+album anchor (`grouped_id`) carries only text, tmedia automatically picks the
+first media neighbour in that album.
 
 ---
 
@@ -357,7 +380,7 @@ tmedia/
 │   └── setup_termux.sh
 ├── examples/links.example.txt
 ├── tests/
-│   ├── test_v14.py               single-account deep resolution, text-only & zero-login
+│   ├── test_v15.py               single-account deep resolution, text-only, zero-login & universal web downloader
 │   └── test_engine.py            bytes / batch / menu regression
 ├── scripts/publish_github.sh     one-command public repo publish (gh CLI)
 └── .github/workflows/ci.yml      syntax + sync + two offline test suites
@@ -365,7 +388,7 @@ tmedia/
 
 The two shell scripts embed `src/tmedia.py` verbatim; CI fails if they drift
 out of sync. CI also runs `bash -n`, `ast.parse`, `--version`, `--help`,
-`tests/test_v14.py` and `tests/test_engine.py` (no Telegram account needed).
+`tests/test_v15.py` and `tests/test_engine.py` (no Telegram account needed).
 
 ### Publish to GitHub (public)
 

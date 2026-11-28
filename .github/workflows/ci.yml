@@ -44,11 +44,11 @@ jobs:
           PY
 
       - name: Install runtime dependencies
-        run: pip install --quiet "Telethon>=1.36,<2" "rich>=13,<15"
+        run: pip install --quiet "Telethon>=1.36,<2" "rich>=13,<15" "yt-dlp"
 
       - name: Offline test suites (no Telegram account needed)
         run: |
-          python3 tests/test_v14.py
+          python3 tests/test_v15.py
           python3 tests/test_engine.py
 
       - name: CLI smoke test

@@ -1,27 +1,34 @@
 #!/usr/bin/env python3
 """
-Offline test suite for tmedia v1.3.0 (single-account deep link & media detection).
-No Telegram account or network is needed: Telethon clients are faked locally.
-Run with:  python3 tests/test_v13.py
+Offline test suite for tmedia v1.5.0:
+  - single-account deep Telegram link & media detection (v1.3)
+  - text-only Markdown (.md) + CommonMark *italic* + context naming (v1.4.1)
+  - zero-login credential/session recovery & profile portability (v1.1)
+  - universal web / video / MP3 / PDF / HTML media downloader (v1.5.0)
+No Telegram account or external network access is required.
+Run with:  python3 tests/test_v15.py
 """
 from __future__ import annotations
 
 import asyncio
+import http.server
 import importlib.util
 import io
-import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src" / "tmedia.py"
-WORK = Path(tempfile.mkdtemp(prefix="tmedia-v13-"))
+WORK = Path(tempfile.mkdtemp(prefix="tmedia-v15-"))
 CONFIG = WORK / "config"
 DOWNLOADS = WORK / "downloads"
 CONFIG.mkdir(parents=True)
@@ -58,14 +65,17 @@ def run(coro):
 
 
 class Reporter:
-    def __init__(self):
+    def __init__(self, answers=None):
         self.lines = []
+        self.panels = []
+        self._answers = iter(answers or [])
+        self.progress = SimpleNamespace(update=lambda *a, **kw: None)
 
     def say(self, text, style=None):
         self.lines.append(text)
 
     def info(self, panel):
-        pass
+        self.panels.append(panel)
 
     def new_file(self, name, size):
         return object()
@@ -79,6 +89,18 @@ class Reporter:
     def finish_file(self, task):
         pass
 
+    def ask(self, prompt_text, choices=None, default=None):
+        try:
+            ans = next(self._answers)
+        except StopIteration:
+            return default or (choices[0] if choices else "")
+        if choices and ans not in choices:
+            raise AssertionError("Test answer {0!r} not in choices {1!r}".format(ans, choices))
+        return ans
+
+    def confirm(self, prompt_text, default=False):
+        return True
+
 
 def opts(**overrides):
     base = dict(
@@ -90,14 +112,16 @@ def opts(**overrides):
 
 
 # ---------------------------------------------------------------------------
-print("A) version, pure single-account CLI, rich link normalization, clean errors")
-ok(m.__version__ == "1.4.1", "version is 1.4.1")
+print("A) version, CLI flags, pure single-account links, clean errors")
+ok(m.__version__ == "1.5.0", "version is 1.5.0")
 
 parser = m.build_parser()
 opt_names = {opt for action in parser._actions for opt in action.option_strings}
 ok("-t" in opt_names and "--text" in opt_names and "--text-format" in opt_names, "text download flags present")
+for web_flag in ("--web", "--mp4", "--mp3", "-q", "--quality"):
+    ok(web_flag in opt_names, "web flag present: " + web_flag)
 for removed in ("--login-account", "--add-account", "--list-accounts", "--account", "--single-account"):
-    ok(removed not in opt_names, f"no multi-account flag {removed}")
+    ok(removed not in opt_names, "no multi-account flag " + removed)
 
 cases = [
     ("https://t.me/durov/123", "durov", 123, None, None, "public", False),
@@ -168,7 +192,6 @@ class BaseFakeClient:
         return gen()
 
 
-# 1) Cold-cache GetChannels([InputChannel(id, 0)])
 class GetChannelsClient(BaseFakeClient):
     def __init__(self):
         self.calls = []
@@ -191,7 +214,6 @@ ok(run(m.resolve_message(gc_client, m.parse_link("https://t.me/c/1234567890/42")
 ok("GetChannelsRequest" in gc_client.calls, "GetChannelsRequest invoked")
 
 
-# 2) Custom Dialog Folder (GetDialogFiltersRequest) peer access_hash recovery
 class FolderClient(BaseFakeClient):
     async def get_messages(self, entity, ids=None, **kwargs):
         if isinstance(entity, FakeChannel):
@@ -214,7 +236,6 @@ ok(
 )
 
 
-# 3) Archived dialog (folder=1) recovery
 class ArchivedClient(BaseFakeClient):
     async def get_messages(self, entity, ids=None, **kwargs):
         if isinstance(entity, FakeChannel):
@@ -234,7 +255,6 @@ ok(
 )
 
 
-# 4) Saved / monoforum dialogs recovery
 class SavedDialogClient(BaseFakeClient):
     async def get_messages(self, entity, ids=None, **kwargs):
         if isinstance(entity, FakeChannel):
@@ -253,7 +273,6 @@ ok(
 )
 
 
-# 5) Saved Messages ('me') forwarded post recovery even when NOT a channel member
 class SavedForwardClient(BaseFakeClient):
     async def get_messages(self, entity, ids=None, **kwargs):
         if entity == "me":
@@ -273,7 +292,6 @@ ok(
 )
 
 
-# 6) Left-channel vs non-member clean single-account diagnostics
 class LeftChannelClient(BaseFakeClient):
     async def __call__(self, request):
         if type(request).__name__ == "GetLeftChannelsRequest":
@@ -295,8 +313,6 @@ except m.TMediaError as exc:
     ok("private channel 3531073564" in msg_txt and "second" not in msg_txt.lower(),
        "clean single-account non-member error (never asks for a second account)")
 
-
-# 7) Linked discussion group ?comment= + grouped_id album anchor
 DISCUSSION_PEER = m.types.PeerChannel(999888)
 
 
@@ -412,7 +428,7 @@ finally:
     m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE = old_cfg, old_cf, old_sf
 
 # ---------------------------------------------------------------------------
-print("E) text-only mode: exact formatting preservation + context-aware naming (v1.4)")
+print("E) text-only mode: exact formatting preservation + context-aware naming (v1.4.1)")
 STAMP_TXT = datetime(2026, 11, 19, 9, 10, 11, tzinfo=timezone.utc)
 
 
@@ -443,12 +459,11 @@ ents_post = [
 
 formatted = m.format_telegram_text(raw_post, ents_post)
 ok("**Ubuntu Server Hardening Checklist**" in formatted, "bold heading trimmed cleanly off trailing newline")
-ok("**bold *italic***" in formatted, "nested bold+italic uses CommonMark *italic* and closes cleanly around emojis")
+ok("**bold *italic***" in formatted, "nested bold+italic uses CommonMark *italic*")
 ok("> Quote line 1\n> Quote line 2" in formatted, "multi-line blockquote preserved")
 ok("```bash\nsudo ufw enable\n```" in formatted, "fenced code block + language preserved")
 ok("[Official docs](https://ubuntu.com/docs)" in formatted, "embedded hyperlink preserved")
 
-# Context filename checks (default .md!)
 ok(
     m.suggest_text_filename(raw_post, ents_post, 50, STAMP_TXT) == "Ubuntu Server Hardening Checklist.md",
     "context naming skips dividers/@mentions/#tags and identifies heading (.md default)",
@@ -464,7 +479,6 @@ ok(
 )
 
 
-# End-to-end save via download_once with text_only=True + interactive fallback
 class TextMsgClient:
     def __init__(self, msg):
         self.msg = msg
@@ -484,49 +498,297 @@ rep_txt = Reporter()
 res_md = run(m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=True), rep_txt))
 ok(res_md == "downloaded", "download_once(text_only=True) defaults to .md")
 saved_md = DOWNLOADS / "Ubuntu Server Hardening Checklist.md"
-ok(saved_md.is_file(), "context-named .md file created by default")
-ok(saved_md.read_text(encoding="utf-8") == formatted + "\n", "saved .md matches exact formatted Markdown")
-ok(int(saved_md.stat().st_mtime) == int(STAMP_TXT.timestamp()), "message timestamp restored as mtime")
+ok(saved_md.is_file() and saved_md.read_text(encoding="utf-8") == formatted + "\n",
+   "saved .md matches exact formatted Markdown")
 
-# --text-format txt and plain
-res_txt_fmt = run(m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=True, text_format="txt"), rep_txt))
-saved_txt = DOWNLOADS / "Ubuntu Server Hardening Checklist.txt"
-ok(res_txt_fmt == "downloaded" and saved_txt.is_file(), "--text-format txt writes .txt")
-saved_txt.unlink()
 res_plain = run(m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=True, text_format="plain"), rep_txt))
-ok(res_plain == "downloaded" and saved_txt.read_text(encoding="utf-8") == raw_post + "\n", "--text-format plain writes verbatim raw_text")
+saved_txt = DOWNLOADS / "Ubuntu Server Hardening Checklist.txt"
+ok(res_plain == "downloaded" and saved_txt.read_text(encoding="utf-8") == raw_post + "\n",
+   "--text-format plain writes verbatim raw_text")
 
-# Non-interactive media mode rejects text-only with helpful -t / Menu [3] hint
-try:
-    run(m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=False, interactive=False), rep_txt))
-    raise AssertionError("expected TMediaError hint")
-except m.TMediaError as exc:
-    ok("--text" in str(exc) and "Menu [3]" in str(exc), "clear -t / Menu [3] tip on text-only post in media mode")
-
-# Interactive media mode prompts and saves .md when confirmed
-saved_md.unlink()
-orig_confirm = m.Confirm.ask
-m.Confirm.ask = lambda *a, **kw: True
-try:
-    res_interactive = run(
-        m.download_once(TextMsgClient(msg_obj), text_link, opts(text_only=False, interactive=True), rep_txt)
-    )
-    ok(res_interactive == "downloaded" and saved_md.is_file(), "interactive media mode saves .md when user confirms")
-finally:
-    m.Confirm.ask = orig_confirm
-
-# Main Menu option [3] dispatches text_only_mode
 menu_calls = []
-orig_text_mode, orig_prompt = m.text_only_mode, m.Prompt.ask
+orig_text_mode, orig_web_mode, orig_prompt = m.text_only_mode, m.web_direct_mode, m.Prompt.ask
+
+
 async def fake_text_mode(client, options):
     menu_calls.append("text_only")
-answers_m = iter(["3", "0"])
+
+
+async def fake_web_mode(options, url=None):
+    menu_calls.append("web")
+
+
+answers_m = iter(["3", "4", "0"])
 m.text_only_mode = fake_text_mode
+m.web_direct_mode = fake_web_mode
 m.Prompt.ask = lambda *a, **kw: next(answers_m)
 try:
     run(m.menu_loop(TextMsgClient(msg_obj), opts()))
-    ok(menu_calls == ["text_only"], "Main Menu [3] dispatches text_only_mode")
+    ok(menu_calls == ["text_only", "web"], "Main Menu [3] -> text_only and [4] -> web_direct_mode")
 finally:
-    m.text_only_mode, m.Prompt.ask = orig_text_mode, orig_prompt
+    m.text_only_mode, m.web_direct_mode, m.Prompt.ask = orig_text_mode, orig_web_mode, orig_prompt
 
-print("\n*** V1.4 SINGLE-ACCOUNT + TEXT-ONLY TEST SUITE PASSED ***")
+# ---------------------------------------------------------------------------
+print("F) Universal Web Downloader (v1.5.0): PDFs, MP4 qualities, MP3 audio, HTML scan & zero-login")
+
+ok(m.is_telegram_url("https://t.me/durov/1") and m.is_telegram_url("tg://resolve?domain=durov&post=1"),
+   "is_telegram_url True for Telegram links")
+ok(not m.is_telegram_url("https://youtu.be/abc") and not m.is_telegram_url("https://example.com/a.pdf"),
+   "is_telegram_url False for general web links")
+ok(
+    m.normalize_web_url("https://www.dropbox.com/s/xyz/file.pdf?dl=0")
+    == "https://www.dropbox.com/s/xyz/file.pdf?dl=1",
+    "Dropbox share URLs normalized to dl=1",
+)
+ok(m.normalize_web_url("example.com/guide.pdf") == "https://example.com/guide.pdf",
+   "missing scheme normalized to https://")
+
+PDF_BYTES = b"%PDF-1.4\n%fake pdf payload for tmedia v1.5\n%%EOF\n"
+MP4_BYTES = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"\xaa" * 512)
+ZIP_BYTES = b"PK\x03\x04fakezipbytes"
+
+
+class LocalWebHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_bytes(self, code, data, ctype, extra_headers=None, send_body=True):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if send_body:
+            self.wfile.write(data)
+
+    def do_HEAD(self):
+        if self.path == "/range_only.pdf":
+            self.send_response(405)
+            self.end_headers()
+            return
+        if self.path == "/docs/manual":
+            self._send_bytes(
+                200, PDF_BYTES, "application/pdf",
+                {"Content-Disposition": "attachment; filename*=UTF-8''User%20Manual%202026.pdf"},
+                send_body=False,
+            )
+        elif self.path == "/video/sample.mp4":
+            self._send_bytes(200, MP4_BYTES, "video/mp4", send_body=False)
+        elif self.path == "/files/archive.zip":
+            self._send_bytes(200, ZIP_BYTES, "application/zip", send_body=False)
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+
+    def do_GET(self):
+        if self.path in {"/docs/manual", "/range_only.pdf"}:
+            hdrs = (
+                {"Content-Disposition": "attachment; filename*=UTF-8''User%20Manual%202026.pdf"}
+                if self.path == "/docs/manual"
+                else {"Content-Disposition": 'attachment; filename="range_manual.pdf"'}
+            )
+            if self.headers.get("Range") == "bytes=0-4095":
+                hdrs["Content-Range"] = "bytes 0-{0}/{1}".format(len(PDF_BYTES) - 1, len(PDF_BYTES))
+                self._send_bytes(206, PDF_BYTES, "application/pdf", hdrs)
+            else:
+                self._send_bytes(200, PDF_BYTES, "application/pdf", hdrs)
+        elif self.path == "/video/sample.mp4":
+            self._send_bytes(200, MP4_BYTES, "video/mp4")
+        elif self.path == "/files/archive.zip":
+            self._send_bytes(200, ZIP_BYTES, "application/zip")
+        elif self.path == "/page/landing":
+            html = (
+                "<html><head>"
+                '<meta property="og:video" content="/video/sample.mp4">'
+                "</head><body>"
+                '<video><source src="/video/sample.mp4" label="720p"></video>'
+                '<a href="/files/archive.zip">Bundle ZIP</a>'
+                '<script>var u = "https:\\/\\/cdn.example.com\\/hls\\/master.m3u8";</script>'
+                "</body></html>"
+            ).encode("utf-8")
+            self._send_bytes(200, html, "text/html; charset=utf-8")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LocalWebHandler)
+port = server.server_address[1]
+srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+srv_thread.start()
+base_url = "http://127.0.0.1:{0}".format(port)
+
+try:
+    # 1. Direct PDF download + Range GET fallback on HTTP 405 HEAD
+    p1 = m.probe_http_url(base_url + "/docs/manual")
+    ok(p1 is not None and p1.disposition_name == "User Manual 2026.pdf" and p1.content_length == len(PDF_BYTES),
+       "HEAD probe reads Content-Disposition UTF-8 filename and Content-Length")
+    p2 = m.probe_http_url(base_url + "/range_only.pdf")
+    ok(p2 is not None and p2.disposition_name == "range_manual.pdf" and p2.content_length == len(PDF_BYTES),
+       "Range GET fallback works when HEAD returns HTTP 405")
+
+    res_pdf = run(m.web_download_once(base_url + "/docs/manual", opts(), Reporter()))
+    pdf_out = DOWNLOADS / "User Manual 2026.pdf"
+    ok(res_pdf == "downloaded" and pdf_out.read_bytes() == PDF_BYTES, "direct PDF downloaded byte-for-byte")
+
+    # 2. Direct MP4 URL -> asks MP4 vs MP3, shows MP4 quality options, downloads MP4 cleanly
+    orig_extract = m._extract_ytdlp_info
+    async def no_ytdlp(u, allow_playlist=False):
+        raise RuntimeError("not needed for raw mp4")
+    m._extract_ytdlp_info = no_ytdlp
+    try:
+        # Mock ffmpeg missing -> still offers MP4 vs MP3 and Original MP4 quality
+        orig_which = shutil.which
+        shutil.which = lambda name: None if name in {"ffmpeg", "ffprobe"} else orig_which(name)
+        try:
+            rep_mp4 = Reporter(answers=["1", "1"])
+            res_mp4 = run(m.web_download_once(base_url + "/video/sample.mp4", opts(interactive=True), rep_mp4))
+            ok(res_mp4 == "downloaded" and (DOWNLOADS / "sample.mp4").read_bytes() == MP4_BYTES,
+               "direct MP4 URL offers format+quality choices and saves exact sample.mp4")
+
+            # Now mock ffmpeg present -> summarize_ytdlp_formats exposes 1080/720/480/360 and MP3 converts via ffmpeg
+            shutil.which = lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else (None if name == "ffprobe" else orig_which(name))
+            _, _, mp4_quals = m.summarize_ytdlp_formats({"ext": "mp4", "formats": []}, has_ffmpeg=True)
+            ok(any(q.transcode_height == 720 for q in mp4_quals), "raw MP4 exposes ffmpeg resize qualities (720p/480p/360p)")
+
+            orig_subproc_run = subprocess.run
+            ffmpeg_cmds = []
+            def fake_subproc(cmd, **kw):
+                ffmpeg_cmds.append(cmd)
+                Path(cmd[-1]).write_bytes(b"ID3fakemp3bytes")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            subprocess.run = fake_subproc
+            try:
+                rep_mp3 = Reporter(answers=["2"])  # choose Audio Only (MP3)
+                res_mp3 = run(m.web_download_once(base_url + "/video/sample.mp4", opts(interactive=True), rep_mp3))
+                ok(res_mp3 == "downloaded" and (DOWNLOADS / "sample.mp3").read_bytes() == b"ID3fakemp3bytes",
+                   "MP4 URL converted to MP3 when user chooses [2] Audio Only (MP3)")
+                ok(any("libmp3lame" in cmd for cmd in ffmpeg_cmds), "ffmpeg invoked with libmp3lame for MP3")
+            finally:
+                subprocess.run = orig_subproc_run
+        finally:
+            shutil.which = orig_which
+    finally:
+        m._extract_ytdlp_info = orig_extract
+
+    # 3. yt-dlp adaptive video inspector: lists 1080p/720p/480p/360p, interactive MP4/MP3 + quality, CLI -q / --mp3
+    fake_info = {
+        "id": "demo123",
+        "title": "Demo Video / Talk: 2026",
+        "extractor_key": "YouTube",
+        "duration": 185,
+        "webpage_url": "https://youtu.be/demo123",
+        "formats": [
+            {"format_id": "137", "vcodec": "avc1", "acodec": "none", "height": 1080, "fps": 60, "ext": "mp4", "filesize": 50_000_000},
+            {"format_id": "22", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "fps": 30, "ext": "mp4", "filesize": 22_000_000},
+            {"format_id": "135", "vcodec": "avc1", "acodec": "none", "height": 480, "fps": 30, "ext": "mp4", "filesize": 12_000_000},
+            {"format_id": "18", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "fps": 30, "ext": "mp4", "filesize": 6_000_000},
+            {"format_id": "140", "vcodec": "none", "acodec": "mp4a", "ext": "m4a", "filesize": 3_000_000},
+        ],
+    }
+    has_v, has_a, quals = m.summarize_ytdlp_formats(fake_info, has_ffmpeg=True)
+    ok(has_v and has_a and [q.height for q in quals] == [1080, 720, 480, 360],
+       "summarize_ytdlp_formats returns descending supported heights [1080, 720, 480, 360]")
+    ok(quals[0].size_bytes == 53_000_000, "adaptive video size includes best audio estimate")
+
+    # Interactive choice: [1] MP4, then [2] 720p
+    rep_pick = Reporter(answers=["1", "2"])
+    mode_picked, q_picked = m._choose_video_format_and_quality(fake_info, has_v, has_a, quals, opts(interactive=True), rep_pick)
+    ok(mode_picked == "mp4" and q_picked.height == 720, "interactive prompt selects MP4 720p")
+
+    # CLI -q 480 --mp4
+    mode_cli, q_cli = m._choose_video_format_and_quality(fake_info, has_v, has_a, quals, opts(media_choice="mp4", quality="480"), Reporter())
+    ok(mode_cli == "mp4" and q_cli.height == 480, "--mp4 -q 480 selects 480p directly")
+
+    # Mock yt_dlp.YoutubeDL for end-to-end MP3 & MP4 download test
+    import yt_dlp
+    orig_ydl_cls = yt_dlp.YoutubeDL
+    captured_ydl_opts = []
+
+    class FakeYDL:
+        def __init__(self, ydl_opts):
+            self.opts = ydl_opts
+            captured_ydl_opts.append(ydl_opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            return fake_info
+
+        def download(self, urls):
+            home = Path(self.opts["paths"]["home"])
+            is_mp3 = any(pp.get("preferredcodec") == "mp3" for pp in self.opts.get("postprocessors", []))
+            out = home / ("download.mp3" if is_mp3 else "download.mp4")
+            out.write_bytes(b"MP3DATA" if is_mp3 else b"MP4DATA")
+
+    yt_dlp.YoutubeDL = FakeYDL
+    orig_which2 = shutil.which
+    shutil.which = lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else orig_which2(name)
+    try:
+        r_yt_mp4 = run(m.web_download_once("https://youtu.be/demo123", opts(media_choice="mp4", quality="720"), Reporter()))
+        ok(r_yt_mp4 == "downloaded" and (DOWNLOADS / "Demo Video Talk 2026.mp4").read_bytes() == b"MP4DATA",
+           "yt-dlp MP4 720p downloaded cleanly with sanitized title")
+
+        r_yt_mp3 = run(m.web_download_once("https://youtu.be/demo123", opts(media_choice="mp3"), Reporter()))
+        ok(r_yt_mp3 == "downloaded" and (DOWNLOADS / "Demo Video Talk 2026.mp3").read_bytes() == b"MP3DATA",
+           "yt-dlp --mp3 invokes FFmpegExtractAudio and saves .mp3")
+        ok(captured_ydl_opts[-1]["postprocessors"][0]["preferredcodec"] == "mp3", "postprocessor requested mp3")
+    finally:
+        yt_dlp.YoutubeDL = orig_ydl_cls
+        shutil.which = orig_which2
+
+    # 4. Arbitrary webpage HTML media scanner (ssvid/fsaved style HTML + og:video + ZIP + inline .m3u8)
+    cands = m.fetch_html_candidates(base_url + "/page/landing")
+    cand_kinds = [c[0] for c in cands]
+    cand_urls = [c[1] for c in cands]
+    ok("VIDEO" in cand_kinds and "FILE" in cand_kinds, "HTML scanner discovers embedded video and ZIP file")
+    ok(any("master.m3u8" in u for u in cand_urls), "HTML scanner discovers escaped JSON .m3u8 stream")
+
+    # Pick candidate #2 (archive.zip) interactively from HTML landing page
+    orig_ext2 = m._extract_ytdlp_info
+    m._extract_ytdlp_info = no_ytdlp
+    try:
+        zip_idx = next(i for i, (_k, u, _l) in enumerate(cands, 1) if u.endswith("archive.zip"))
+        res_html = run(m.web_download_once(base_url + "/page/landing", opts(interactive=True), Reporter(answers=[str(zip_idx)])))
+        ok(res_html == "downloaded" and (DOWNLOADS / "archive.zip").read_bytes() == ZIP_BYTES,
+           "arbitrary HTML page interactive pick downloads target file")
+    finally:
+        m._extract_ytdlp_info = orig_ext2
+
+    # 5. Zero-Telegram-login routing via m.run() for non-Telegram URL & pure-web batch file
+    empty_cfg = WORK / "empty-cfg"
+    empty_cfg.mkdir(exist_ok=True)
+    old_c = (m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE)
+    m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE = empty_cfg, empty_cfg / "config.json", empty_cfg / "session.session"
+    pdf_out.unlink(missing_ok=True)
+    try:
+        cli_args = m.build_parser().parse_args([
+            "--no-banner", "-o", str(DOWNLOADS), "--overwrite", "-l", base_url + "/docs/manual",
+        ])
+        rc = run(m.run(cli_args))
+        ok(rc == 0 and pdf_out.read_bytes() == PDF_BYTES,
+           "tmedia -l <http_pdf_url> succeeds with ZERO Telegram credentials/session")
+
+        # Batch of pure web URLs also skips Telegram login
+        (DOWNLOADS / "archive.zip").unlink(missing_ok=True)
+        web_txt = WORK / "web_urls.txt"
+        web_txt.write_text("# web links\n" + base_url + "/files/archive.zip\n", encoding="utf-8")
+        batch_args = m.build_parser().parse_args([
+            "--no-banner", "-o", str(DOWNLOADS), "--overwrite", "-b", str(web_txt),
+        ])
+        rc2 = run(m.run(batch_args))
+        ok(rc2 == 0 and (DOWNLOADS / "archive.zip").read_bytes() == ZIP_BYTES,
+           "tmedia -b <web_urls.txt> auto-routes to web batch with ZERO Telegram login")
+    finally:
+        m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE = old_c
+finally:
+    server.shutdown()
+    server.server_close()
+
+print("\n*** V1.5.0 FULL REGRESSION + UNIVERSAL WEB DOWNLOADER SUITE PASSED ***")

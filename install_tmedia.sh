@@ -8,7 +8,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-readonly TM_VERSION="1.4.1"
+readonly TM_VERSION="1.5.0"
 readonly TM_PREFIX="/opt/tmedia"
 readonly TM_VENV="$TM_PREFIX/venv"
 readonly TM_PY="$TM_PREFIX/tmedia.py"
@@ -96,6 +96,7 @@ tm_pkg_installed() {
             python3-pip)  python3 -m pip --version >/dev/null 2>&1 ;;
             python3-venv) python3 -m venv --help >/dev/null 2>&1 ;;
             zenity)       command -v zenity >/dev/null 2>&1 ;;
+            ffmpeg)       command -v ffmpeg >/dev/null 2>&1 ;;
             *)            false ;;
         esac
     fi
@@ -152,9 +153,18 @@ PIP_CMD=( "$TM_VENV/bin/python" -m pip install --quiet --no-input
           --disable-pip-version-check --retries 2 --timeout 30 )
 
 if ! env "${PIP_ENV[@]}" "${PIP_CMD[@]}" \
-        "Telethon>=1.36,<2" "rich>=13,<15" >>"$BUILD_DIR/pip.log" 2>&1; then
+        "Telethon>=1.36,<2" "rich>=13,<15" "yt-dlp" >>"$BUILD_DIR/pip.log" 2>&1; then
     tail -n 30 "$BUILD_DIR/pip.log" >&2 || true
-    fail "Could not install Python libraries (Telethon, rich). Check your network."
+    fail "Could not install Python libraries (Telethon, rich, yt-dlp). Check your network."
+fi
+
+# ffmpeg enables MP3 audio extraction and merging 1080p+ adaptive MP4 streams.
+if ! command -v ffmpeg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+    step "Installing optional ffmpeg (for MP3 audio & HD video merge) ..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >>"$BUILD_DIR/apt.log" 2>&1 || true
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg >>"$BUILD_DIR/apt.log" 2>&1; then
+        printf '    [i] ffmpeg unavailable via apt - continuing (install ffmpeg later for MP3/HD merge)\n'
+    fi
 fi
 
 # cryptg is a C accelerator for MTProto decryption. It is attempted in its
@@ -189,6 +199,10 @@ Design goals
   existing authorised Telethon session anywhere on the machine is reused.
   `--export-profile` / `--import-profile` move a login between PCs with no
   new code. Only if nothing is recoverable is a compact `>` guide shown.
+* Universal Web Downloader (v1.5): Main Menu `[4]` and any `http(s)://` URL
+  download PDFs/files directly, detect video streams (YouTube, FB, IG, TikTok,
+  MP4, HLS, general webpages), ask MP4 vs MP3, list supported MP4 qualities, and
+  discover embedded media on arbitrary websites.
 * Text-only Markdown + exact formatting (v1.4.1): `-t / --text` (and Main Menu `[3]`)
   saves text posts as formatted `.md` files with exact layout & formatting
   preserved, automatically named from the text's detected topic/context.
@@ -220,7 +234,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import http.cookiejar
 import json
+from html.parser import HTMLParser
 import math
 import mimetypes
 import os
@@ -238,9 +254,11 @@ from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Sequence, Union
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
-__version__ = "1.4.1"
+__version__ = "1.5.0"
 APP_NAME = "tmedia"
 
 # ---------------------------------------------------------------------------
@@ -274,7 +292,7 @@ except ImportError as _exc:  # A broken venv must not produce a traceback.
         "[!] Error: a required Python package is missing ({0}).\n".format(
             getattr(_exc, "name", None) or _exc
         )
-        + "    Fix: /opt/tmedia/venv/bin/python -m pip install Telethon rich cryptg\n"
+        + "    Fix: /opt/tmedia/venv/bin/python -m pip install Telethon rich yt-dlp cryptg\n"
         + "    (or simply re-run install_tmedia.sh)\n"
     )
     raise SystemExit(1)
@@ -1091,6 +1109,14 @@ def doctor() -> int:
     grid.add_row(Text("API credentials", style="dim"), Text(discovered[1] if discovered else "NOT FOUND", style="green" if discovered else "bold red"))
     grid.add_row(Text("Session", style="dim"), Text(session_state, style="green" if "valid" in session_state else "yellow"))
     grid.add_row(Text("Telegram Desktop", style="dim"), Text(desktop or "not detected", style="white"))
+    yt_ver = _ytdlp_version()
+    ffmpeg_path = shutil.which("ffmpeg")
+    grid.add_row(Text("Web engine (yt-dlp)", style="dim"),
+                 Text(yt_ver if yt_ver else "not installed (pip install yt-dlp)",
+                      style="green" if yt_ver else "yellow"))
+    grid.add_row(Text("Media tools (ffmpeg)", style="dim"),
+                 Text(ffmpeg_path or "not installed (needed for MP3 & 1080p+ merge)",
+                      style="green" if ffmpeg_path else "yellow"))
     grid.add_row(Text("Downloads", style="dim"), Text(downloads, style="white"))
     grid.add_row(Text("Python", style="dim"), Text(platform.python_version() + " on " + platform.system(), style="white"))
     console.print(Panel(grid, title="tmedia --doctor", border_style="cyan", title_align="left"))
@@ -1956,6 +1982,1000 @@ def text_panel(info: TextInfo, destination: Path, link: TelegramLink) -> Panel:
 
 
 # ---------------------------------------------------------------------------
+# 5c. Universal Website, Video/Audio & Direct File Downloader (v1.5)
+# ---------------------------------------------------------------------------
+
+
+_WEB_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+_VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv", ".ts"}
+_AUDIO_EXTS = {".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac", ".wma"}
+_STREAM_EXTS = {".m3u8", ".mpd"}
+_DIRECT_FILE_EXTS = {
+    ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz",
+    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".csv",
+    ".epub", ".mobi", ".apk", ".deb", ".rpm", ".exe", ".msi", ".dmg", ".iso",
+    ".bin", ".img", ".json", ".xml", ".txt", ".md", ".svg", ".png", ".jpg",
+    ".jpeg", ".webp", ".gif", ".bmp", ".tiff",
+}
+_DIRECT_MIME_PREFIXES = (
+    "application/pdf",
+    "application/zip",
+    "application/x-zip",
+    "application/x-rar",
+    "application/x-7z",
+    "application/x-tar",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-bzip2",
+    "application/x-xz",
+    "application/msword",
+    "application/vnd.",
+    "application/epub",
+    "application/json",
+    "application/xml",
+    "text/plain",
+    "text/csv",
+    "image/",
+)
+
+
+def _ytdlp_version() -> Optional[str]:
+    try:
+        import yt_dlp  # type: ignore
+        return getattr(getattr(yt_dlp, "version", None), "__version__", "installed")
+    except Exception:
+        return None
+
+
+def is_telegram_url(raw: str) -> bool:
+    """True when `raw` points to Telegram (t.me / telegram.me / tg://)."""
+    text = (raw or "").strip().strip("\"'<>,;")
+    if not text:
+        return False
+    if text.lower().startswith("tg://"):
+        return True
+    candidate = text if "://" in text else "https://" + text.lstrip("/")
+    host = (urlparse(candidate).hostname or "").lower()
+    return host in TELEGRAM_HOSTS
+
+
+def normalize_web_url(raw: str) -> str:
+    """Validate and normalize an HTTP/HTTPS web URL (converting common share hints)."""
+    text = (raw or "").strip().strip("\"'<>,;")
+    if not text:
+        raise TMediaError("Empty URL. Paste a website, video, audio or file link.")
+    if "://" not in text:
+        text = "https://" + text.lstrip("/")
+    parsed = urlparse(text)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        raise TMediaError("Unsupported URL scheme. Expected an http:// or https:// link.")
+
+    host = (parsed.hostname or "").lower()
+    if host.endswith("dropbox.com") and parsed.path:
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        if qs.get("dl") == ["0"] or "dl" not in qs:
+            qs["dl"] = ["1"]
+            flat = [(k, v) for k, vals in qs.items() for v in (vals or [""])]
+            parsed = parsed._replace(query=urlencode(flat))
+            text = urlunparse(parsed)
+    return text
+
+
+def _parse_content_disposition(header: Optional[str]) -> Optional[str]:
+    if not header:
+        return None
+    m_ext = re.search(r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)", header)
+    if m_ext:
+        return unquote(m_ext.group(1)).strip().strip("\"'")
+    m_plain = re.search(r'filename\s*=\s*"([^"\r\n]+)"', header)
+    if m_plain:
+        return unquote(m_plain.group(1)).strip()
+    m_bare = re.search(r"filename\s*=\s*([^;\r\n]+)", header)
+    if m_bare:
+        return unquote(m_bare.group(1)).strip().strip("\"'")
+    return None
+
+
+@dataclass(frozen=True)
+class WebProbe:
+    url: str
+    final_url: str
+    content_type: str
+    content_length: Optional[int]
+    disposition_name: Optional[str]
+    status: int
+
+
+def _make_http_opener():
+    jar = http.cookiejar.CookieJar()
+    return build_opener(HTTPCookieProcessor(jar))
+
+
+def probe_http_url(url: str, timeout: int = 18) -> Optional[WebProbe]:
+    """
+    Lightweight HEAD (falling back to Range GET 0-4095) to inspect Content-Type,
+    Content-Length, redirects and Content-Disposition filename.
+    Returns None only if the remote rejects plain HTTP probing so yt-dlp can try.
+    """
+    opener = _make_http_opener()
+    base_headers = {
+        "User-Agent": _WEB_USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Connection": "close",
+    }
+
+    def attempt(method: str, extra_headers=None):
+        hdrs = dict(base_headers)
+        if extra_headers:
+            hdrs.update(extra_headers)
+        req = Request(url, headers=hdrs, method=method)
+        with opener.open(req, timeout=timeout) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            clen_raw = resp.headers.get("Content-Length")
+            clen = None
+            if clen_raw and clen_raw.strip().isdigit():
+                clen = int(clen_raw.strip())
+            elif resp.headers.get("Content-Range"):
+                cr = resp.headers.get("Content-Range", "")
+                m_cr = re.search(r"/(\d+)$", cr.strip())
+                if m_cr:
+                    clen = int(m_cr.group(1))
+            disp = _parse_content_disposition(resp.headers.get("Content-Disposition"))
+            return WebProbe(
+                url=url,
+                final_url=resp.geturl() or url,
+                content_type=ctype,
+                content_length=clen,
+                disposition_name=disp,
+                status=getattr(resp, "status", 200) or 200,
+            )
+
+    try:
+        return attempt("HEAD")
+    except HTTPError as exc:
+        if exc.code in {400, 403, 405, 406, 501}:
+            try:
+                return attempt("GET", {"Range": "bytes=0-4095"})
+            except Exception:
+                return None
+        if exc.code == 404:
+            raise TMediaError("Page or file not found (HTTP 404): {0}".format(shorten(url, 60)))
+        return None
+    except (URLError, OSError, TimeoutError):
+        return None
+
+
+def _url_ext(url: str, disp_name: Optional[str] = None) -> str:
+    if disp_name:
+        ext = os.path.splitext(disp_name)[1].lower()
+        if ext:
+            return ext
+    path = unquote(urlparse(url).path or "")
+    ext = os.path.splitext(path)[1].lower()
+    if path.lower().endswith(".tar.gz"):
+        return ".tar.gz"
+    return ext
+
+
+def _derive_http_filename(probe: WebProbe, forced_ext: Optional[str] = None) -> str:
+    name = probe.disposition_name
+    if not name:
+        raw_base = unquote(os.path.basename(urlparse(probe.final_url).path.rstrip("/")))
+        if raw_base and raw_base not in {"download", "file", "index.php", "index.html"}:
+            name = raw_base
+    if not name:
+        host = (urlparse(probe.final_url).hostname or "download").replace("www.", "")
+        name = "{0}_{1}".format(host.split(".")[0] or "file", datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
+    stem, ext = os.path.splitext(name)
+    if forced_ext:
+        name = stem + forced_ext
+    elif not ext and probe.content_type:
+        guessed = mimetypes.guess_extension(probe.content_type)
+        if guessed == ".jpe":
+            guessed = ".jpg"
+        if guessed:
+            name += guessed
+    return safe_filename(name)
+
+
+def _is_video_probe(probe: Optional[WebProbe], raw_url: str) -> bool:
+    if probe is not None:
+        ext = _url_ext(probe.final_url, probe.disposition_name)
+        if probe.content_type.startswith("video/") or ext in _VIDEO_EXTS or ext in _STREAM_EXTS:
+            return True
+        if probe.content_type in {"application/vnd.apple.mpegurl", "application/x-mpegurl", "application/dash+xml"}:
+            return True
+    return _url_ext(raw_url) in (_VIDEO_EXTS | _STREAM_EXTS)
+
+
+def _is_audio_probe(probe: Optional[WebProbe], raw_url: str) -> bool:
+    if probe is not None:
+        ext = _url_ext(probe.final_url, probe.disposition_name)
+        if probe.content_type.startswith("audio/") or ext in _AUDIO_EXTS:
+            return True
+    return _url_ext(raw_url) in _AUDIO_EXTS
+
+
+def _is_direct_file_probe(probe: Optional[WebProbe], raw_url: str) -> bool:
+    if probe is None:
+        return False
+    if _is_video_probe(probe, raw_url) or _is_audio_probe(probe, raw_url):
+        return False
+    ctype = probe.content_type
+    if ctype in {"text/html", "application/xhtml+xml"}:
+        return False
+    ext = _url_ext(probe.final_url, probe.disposition_name)
+    if ctype.startswith(_DIRECT_MIME_PREFIXES) or ctype == "application/octet-stream":
+        return True
+    if ext in _DIRECT_FILE_EXTS:
+        return True
+    if probe.disposition_name and ext not in _VIDEO_EXTS and ext not in _AUDIO_EXTS:
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class VideoQuality:
+    label: str
+    height: int
+    format_spec: str
+    size_bytes: Optional[int]
+    fps: Optional[float]
+    note: str
+    transcode_height: Optional[int] = None
+
+
+def _probe_local_video_height(url: str) -> Optional[int]:
+    """Quick ffprobe check for direct .mp4 links when yt-dlp has no height metadata."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe, "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=height", "-of", "csv=p=0", url,
+            ],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        val = (proc.stdout or "").strip().splitlines()
+        if val and val[0].strip().isdigit():
+            return int(val[0].strip())
+    except Exception:
+        pass
+    return None
+
+
+def summarize_ytdlp_formats(info: dict, has_ffmpeg: bool, probe: Optional[WebProbe] = None):
+    """
+    Analyze yt-dlp info_dict into:
+      (has_video: bool, has_audio: bool, qualities: list[VideoQuality])
+    """
+    formats = list(info.get("formats") or [])
+    has_video = False
+    has_audio = False
+    best_by_height = {}
+    audio_sizes = []
+
+    for fmt in formats:
+        vcodec = fmt.get("vcodec") or "unknown"
+        acodec = fmt.get("acodec") or "unknown"
+        fsize = fmt.get("filesize") or fmt.get("filesize_approx")
+        if vcodec != "none":
+            has_video = True
+        if acodec != "none":
+            has_audio = True
+            if vcodec == "none" and fsize:
+                audio_sizes.append(int(fsize))
+        h = fmt.get("height")
+        if vcodec != "none" and isinstance(h, int) and h > 0:
+            has_both = acodec != "none"
+            score = (
+                1 if (has_both or has_ffmpeg) else 0,
+                1 if fmt.get("ext") == "mp4" else 0,
+                1 if has_both else 0,
+                float(fmt.get("fps") or 0),
+                float(fmt.get("tbr") or 0),
+            )
+            prev = best_by_height.get(h)
+            if prev is None or score > prev[0]:
+                best_by_height[h] = (score, fmt)
+
+    if not formats and info.get("ext") in {e.lstrip(".") for e in _AUDIO_EXTS}:
+        has_video = False
+        has_audio = True
+    elif not has_video and not has_audio:
+        has_video = True
+        has_audio = True
+
+    max_audio = max(audio_sizes) if audio_sizes else 0
+    qualities = []
+
+    for h in sorted(best_by_height.keys(), reverse=True):
+        _, fmt = best_by_height[h]
+        fps = fmt.get("fps")
+        fsize = fmt.get("filesize") or fmt.get("filesize_approx")
+        if fsize and fmt.get("acodec") == "none" and max_audio:
+            est_size = int(fsize) + max_audio
+        else:
+            est_size = int(fsize) if fsize else None
+        if est_size is None and probe and probe.content_length and len(best_by_height) == 1:
+            est_size = probe.content_length
+
+        if has_ffmpeg:
+            fmt_spec = (
+                "bestvideo[height={h}][ext=mp4]+bestaudio[ext=m4a]/"
+                "bestvideo[height={h}]+bestaudio/"
+                "best[height={h}]/"
+                "bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+            ).format(h=h)
+        else:
+            fmt_spec = "best[height={h}][vcodec!=none][acodec!=none]/best[height<={h}][vcodec!=none][acodec!=none]/best".format(h=h)
+
+        tag = "4K" if h >= 2160 else ("2K" if h >= 1440 else ("FullHD" if h == 1080 else ("HD" if h == 720 else "")))
+        parts = []
+        if tag:
+            parts.append(tag)
+        if fps and fps >= 45:
+            parts.append("{0}fps".format(int(fps)))
+        if not has_ffmpeg and fmt.get("acodec") == "none":
+            parts.append("no audio without ffmpeg")
+        qualities.append(
+            VideoQuality(
+                label="{0}p".format(h),
+                height=h,
+                format_spec=fmt_spec,
+                size_bytes=est_size,
+                fps=fps,
+                note=" · ".join(parts),
+            )
+        )
+
+    if has_video and not qualities:
+        native_h = None
+        for fmt in formats:
+            if isinstance(fmt.get("height"), int) and fmt.get("height") > 0:
+                native_h = fmt["height"]
+                break
+        if native_h is None and info.get("webpage_url"):
+            native_h = _probe_local_video_height(info.get("url") or info.get("webpage_url"))
+        raw_size = (
+            info.get("filesize")
+            or info.get("filesize_approx")
+            or (probe.content_length if probe else None)
+        )
+        qualities.append(
+            VideoQuality(
+                label="{0}p (Original)".format(native_h) if native_h else "Original MP4",
+                height=native_h or 9999,
+                format_spec="best[ext=mp4]/best",
+                size_bytes=int(raw_size) if raw_size else None,
+                fps=None,
+                note="exact source file",
+            )
+        )
+        if has_ffmpeg:
+            cap = native_h if native_h else 1080
+            for target_h in (1080, 720, 480, 360):
+                if target_h < cap:
+                    qualities.append(
+                        VideoQuality(
+                            label="{0}p (MP4)".format(target_h),
+                            height=target_h,
+                            format_spec="best[ext=mp4]/best",
+                            size_bytes=None,
+                            fps=None,
+                            note="ffmpeg resized MP4",
+                            transcode_height=target_h,
+                        )
+                    )
+
+    return has_video, has_audio, qualities
+
+
+class _SilentYtdlpLogger:
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        pass
+
+
+class _HTMLMediaParser(HTMLParser):
+    """Extract embedded media & downloadable file URLs from arbitrary HTML."""
+
+    def __init__(self, base_url: str):
+        super().__init__()
+        self.base_url = base_url
+        self.items = []
+        self._in_a = False
+        self._a_href = None
+        self._a_text = []
+
+    def _add(self, priority: int, kind: str, raw_url: Optional[str], label: str = "") -> None:
+        val = (raw_url or "").strip()
+        if not val or val.startswith(("data:", "javascript:", "mailto:", "#")):
+            return
+        full = urljoin(self.base_url, val)
+        if urlparse(full).scheme not in {"http", "https"}:
+            return
+        self.items.append((priority, kind, full, label.strip()))
+
+    def handle_starttag(self, tag: str, attrs):
+        attr = dict((k.lower(), v) for k, v in attrs if k)
+        t = tag.lower()
+        if t == "meta":
+            prop = (attr.get("property") or attr.get("name") or "").lower()
+            content = attr.get("content")
+            if prop in {"og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"}:
+                self._add(1, "VIDEO", content, prop)
+            elif prop in {"og:audio", "og:audio:url", "og:audio:secure_url"}:
+                self._add(2, "AUDIO", content, prop)
+            elif (attr.get("http-equiv") or "").lower() == "refresh":
+                m_ref = re.search(r"url\s*=\s*([^;\s]+)", content or "", re.I)
+                if m_ref:
+                    self._add(3, "LINK", m_ref.group(1), "redirect")
+        elif t in {"video", "audio", "source"}:
+            src_val = attr.get("src") or attr.get("data-src")
+            kind = "AUDIO" if t == "audio" else "VIDEO"
+            self._add(1, kind, src_val, attr.get("label") or attr.get("res") or "")
+        elif t == "a" and attr.get("href"):
+            self._in_a = True
+            self._a_href = attr["href"]
+            self._a_text = []
+
+    def handle_data(self, data: str):
+        if self._in_a and data:
+            self._a_text.append(data)
+
+    def handle_endtag(self, tag: str):
+        if tag.lower() == "a" and self._in_a:
+            href = self._a_href
+            label = " ".join(self._a_text).strip()
+            self._in_a = False
+            self._a_href = None
+            self._a_text = []
+            if href:
+                full = urljoin(self.base_url, href)
+                ext = _url_ext(full)
+                if ext in (_VIDEO_EXTS | _STREAM_EXTS):
+                    self._add(2, "VIDEO", full, label)
+                elif ext in _AUDIO_EXTS:
+                    self._add(2, "AUDIO", full, label)
+                elif ext == ".pdf":
+                    self._add(2, "PDF", full, label)
+                elif ext in _DIRECT_FILE_EXTS:
+                    self._add(3, "FILE", full, label)
+
+
+def extract_html_media_candidates(base_url: str, html_text: str):
+    """Pure parser helper: discover videos, audio, PDFs and files in HTML/JSON."""
+    parser = _HTMLMediaParser(base_url)
+    try:
+        parser.feed(html_text)
+    except Exception:
+        pass
+
+    raw_items = list(parser.items)
+    unescaped = html_text.replace("\\/", "/")
+    for match in re.finditer(
+        r"https?://[^\s\"'<>\\]+\.(?:m3u8|mpd|mp4|webm|mkv|mp3|m4a|pdf|zip)(?:\?[^\s\"'<>\\]*)?",
+        unescaped,
+        re.I,
+    ):
+        found_url = match.group(0).rstrip(".,;)]}")
+        ext = _url_ext(found_url)
+        kind = "VIDEO" if ext in (_VIDEO_EXTS | _STREAM_EXTS) else (
+            "AUDIO" if ext in _AUDIO_EXTS else ("PDF" if ext == ".pdf" else "FILE")
+        )
+        raw_items.append((2, kind, found_url, ""))
+
+    raw_items.sort(key=lambda item: item[0])
+    deduped = []
+    seen = set()
+    for _prio, kind, url_item, label in raw_items:
+        if url_item in seen or url_item == base_url:
+            continue
+        seen.add(url_item)
+        fname = unquote(os.path.basename(urlparse(url_item).path)) or label or shorten(url_item, 42)
+        deduped.append((kind, url_item, fname))
+    return deduped
+
+
+def fetch_html_candidates(url: str, timeout: int = 18):
+    """Fetch HTML (capped at 4 MB) and return extracted media/file links."""
+    opener = _make_http_opener()
+    req = Request(
+        url,
+        headers={
+            "User-Agent": _WEB_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Connection": "close",
+        },
+        method="GET",
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            final_url = resp.geturl() or url
+            raw = resp.read(4 * 1024 * 1024)
+            html_text = raw.decode("utf-8", errors="replace")
+            return extract_html_media_candidates(final_url, html_text)
+    except HTTPError as exc:
+        if exc.code in {401, 403}:
+            raise TMediaError(
+                "Website refused automated access (HTTP {0} / login or bot protection).".format(exc.code)
+            )
+        raise TMediaError("Could not read webpage (HTTP {0}).".format(exc.code))
+    except (URLError, OSError, TimeoutError) as exc:
+        raise TMediaError("Could not reach website: {0}".format(humanize_error(exc)))
+
+
+async def _run_sync(fn, *args, **kwargs):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, lambda: fn(*args, **kwargs))
+
+
+async def download_http_file(
+    probe: WebProbe,
+    opts: Options,
+    reporter,
+    convert_mp3: bool = False,
+    transcode_height: Optional[int] = None,
+) -> str:
+    """Stream any direct HTTP(S) file to disk atomically with a Rich progress bar."""
+    forced_ext = ".mp3" if convert_mp3 else (".mp4" if transcode_height else None)
+    filename = _derive_http_filename(probe, forced_ext=forced_ext)
+    destination = (opts.output / filename).resolve()
+    if destination.parent != opts.output.resolve():
+        raise TMediaError("Refusing to write outside the download directory (unsafe filename).")
+
+    if decide_existing(destination, opts, reporter) == "skip":
+        reporter.say("[!] Skipped: '{0}' already exists in {1}".format(filename, opts.output), "yellow")
+        return "skipped"
+
+    if opts.interactive:
+        grid = Table.grid(padding=(0, 2))
+        grid.add_row(Text("Filename", style="dim"), Text(filename, style="bold white"))
+        grid.add_row(Text("Size", style="dim"), Text(human_size(probe.content_length), style="white"))
+        grid.add_row(Text("Type", style="dim"), Text(probe.content_type or "file", style="white"))
+        grid.add_row(Text("Source", style="dim"), Text(shorten(probe.final_url, 64), style="dim"))
+        grid.add_row(Text("Save to", style="dim"), Text(str(destination), style="cyan"))
+        reporter.info(Panel(grid, title="Web file found", border_style="cyan", title_align="left"))
+
+    raw_part = opts.output / (".tmedia-" + uuid.uuid4().hex + ".part")
+    proc_part = opts.output / (".tmedia-pp-" + uuid.uuid4().hex + (".mp3" if convert_mp3 else ".mp4"))
+    task = reporter.new_file(filename, probe.content_length)
+    loop = asyncio.get_running_loop()
+
+    def _stream_sync():
+        opener = _make_http_opener()
+        req = Request(
+            probe.final_url,
+            headers={"User-Agent": _WEB_USER_AGENT, "Accept": "*/*", "Connection": "close"},
+            method="GET",
+        )
+        received = 0
+        with opener.open(req, timeout=30) as resp:
+            total_hdr = resp.headers.get("Content-Length")
+            total = int(total_hdr) if (total_hdr and total_hdr.strip().isdigit()) else probe.content_length
+            fd = os.open(str(raw_part), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            try:
+                while True:
+                    chunk = resp.read(128 * 1024)
+                    if not chunk:
+                        break
+                    os.write(fd, chunk)
+                    received += len(chunk)
+                    loop.call_soon_threadsafe(reporter.update, task, received)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        return received, total
+
+    try:
+        received, expected = await _run_sync(_stream_sync)
+        if not raw_part.exists() or received == 0:
+            raise TMediaError("Server returned an empty file for {0}.".format(filename))
+        if expected and received != expected:
+            raise TMediaError(
+                "Incomplete download ({0} of {1}). Partial file removed.".format(
+                    human_size(received), human_size(expected)
+                )
+            )
+
+        final_temp = raw_part
+        if convert_mp3 or transcode_height:
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if ffmpeg_bin:
+                reporter.say(
+                    "[*] Converting with ffmpeg ({0})…".format("MP3 audio" if convert_mp3 else "{0}p MP4".format(transcode_height)),
+                    "dim cyan",
+                )
+                cmd = [ffmpeg_bin, "-y", "-loglevel", "error", "-i", str(raw_part)]
+                if convert_mp3:
+                    cmd += ["-vn", "-c:a", "libmp3lame", "-q:a", "2", str(proc_part)]
+                else:
+                    cmd += [
+                        "-vf", "scale=-2:{0}".format(transcode_height),
+                        "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+                        "-c:a", "aac", "-movflags", "+faststart", str(proc_part),
+                    ]
+                proc = await _run_sync(subprocess.run, cmd, capture_output=True, text=True, check=False)
+                if proc.returncode == 0 and proc_part.exists() and proc_part.stat().st_size > 0:
+                    final_temp = proc_part
+                elif convert_mp3:
+                    raise TMediaError("ffmpeg could not convert this file to MP3.")
+
+        os.replace(str(final_temp), str(destination))
+        apply_metadata(destination, None)
+    finally:
+        raw_part.unlink(missing_ok=True)
+        proc_part.unlink(missing_ok=True)
+        reporter.finish_file(task)
+
+    reporter.say("[+] Saved -> {0}  ({1})".format(destination, human_size(destination.stat().st_size)), "bold green")
+    return "downloaded"
+
+
+async def _extract_ytdlp_info(url: str, allow_playlist: bool = False):
+    try:
+        import yt_dlp  # type: ignore
+    except ImportError as exc:
+        raise TMediaError(
+            "Web video/audio extraction requires 'yt-dlp'. Re-run upgrade_tmedia.sh or pip install yt-dlp."
+        ) from exc
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": not allow_playlist,
+        "logger": _SilentYtdlpLogger(),
+        "http_headers": {"User-Agent": _WEB_USER_AGENT},
+        "socket_timeout": 20,
+    }
+
+    def _run_extract():
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            return ydl.extract_info(url, download=False)
+
+    return await _run_sync(_run_extract)
+
+
+def _format_duration(seconds) -> str:
+    if not seconds or seconds <= 0:
+        return "unknown"
+    total = int(seconds)
+    hrs, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    return "{0:d}:{1:02d}:{2:02d}".format(hrs, mins, secs) if hrs else "{0:d}:{1:02d}".format(mins, secs)
+
+
+async def _download_ytdlp_entry(
+    entry_url: str,
+    info: dict,
+    mode: str,
+    quality: Optional[VideoQuality],
+    opts: Options,
+    reporter,
+) -> str:
+    """Download one extracted yt-dlp entry atomically into opts.output."""
+    import yt_dlp  # type: ignore
+
+    has_ffmpeg = bool(shutil.which("ffmpeg"))
+    title_raw = info.get("title") or info.get("id") or "media"
+    ext = ".mp3" if (mode == "mp3" and has_ffmpeg) else (".mp4" if mode == "mp4" else ("." + (info.get("ext") or "m4a")))
+    clean_title = re.sub(r"\s+", " ", re.sub(r"[\x00/\\<>:\"|?*]+", " ", str(title_raw))).strip() or "media"
+    dest_name = safe_filename(clean_title + ext)
+    destination = (opts.output / dest_name).resolve()
+    if destination.parent != opts.output.resolve():
+        raise TMediaError("Refusing to write outside the download directory (unsafe filename).")
+
+    if decide_existing(destination, opts, reporter) == "skip":
+        reporter.say("[!] Skipped: '{0}' already exists in {1}".format(dest_name, opts.output), "yellow")
+        return "skipped"
+
+    if mode == "mp3" and not has_ffmpeg:
+        reporter.say("[i] ffmpeg not found — saving native audio format instead of MP3.", "yellow")
+
+    temp_dir = opts.output / (".tmedia-yt-" + uuid.uuid4().hex)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    task = reporter.new_file(dest_name, quality.size_bytes if quality else None)
+    loop = asyncio.get_running_loop()
+
+    def progress_hook(d):
+        if d.get("status") == "downloading":
+            dl = int(d.get("downloaded_bytes") or 0)
+            tot = d.get("total_bytes") or d.get("total_bytes_estimate")
+            if tot:
+                loop.call_soon_threadsafe(
+                    reporter.progress.update, task, total=int(tot), completed=dl
+                )
+            else:
+                loop.call_soon_threadsafe(reporter.update, task, dl)
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": True,
+        "logger": _SilentYtdlpLogger(),
+        "progress_hooks": [progress_hook],
+        "paths": {"home": str(temp_dir), "temp": str(temp_dir)},
+        "outtmpl": {"default": "download.%(ext)s"},
+        "http_headers": {"User-Agent": _WEB_USER_AGENT},
+        "socket_timeout": 30,
+        "retries": 4,
+    }
+
+    if mode == "mp3":
+        ydl_opts["format"] = "bestaudio/best"
+        if has_ffmpeg:
+            ydl_opts["postprocessors"] = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ]
+    else:
+        ydl_opts["format"] = (
+            quality.format_spec if quality else ("bestvideo+bestaudio/best" if has_ffmpeg else "best[vcodec!=none][acodec!=none]/best")
+        )
+        if has_ffmpeg:
+            ydl_opts["merge_output_format"] = "mp4"
+
+    def _do_download():
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([entry_url])
+
+    try:
+        await _run_sync(_do_download)
+        candidates = [p for p in temp_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
+        if not candidates:
+            raise TMediaError("Download produced no output file.")
+        produced = max(candidates, key=lambda p: p.stat().st_size)
+        if produced.stat().st_size == 0:
+            raise TMediaError("Downloaded file is empty.")
+
+        actual_ext = produced.suffix.lower()
+        if actual_ext and actual_ext != destination.suffix.lower():
+            destination = destination.with_suffix(actual_ext)
+            if decide_existing(destination, opts, reporter) == "skip":
+                reporter.say("[!] Skipped: '{0}' already exists in {1}".format(destination.name, opts.output), "yellow")
+                return "skipped"
+
+        os.replace(str(produced), str(destination))
+        apply_metadata(destination, None)
+    except Exception as exc:
+        if isinstance(exc, TMediaError):
+            raise
+        raise TMediaError("Web media download failed: {0}".format(humanize_error(exc)))
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        reporter.finish_file(task)
+
+    reporter.say("[+] Saved -> {0}  ({1})".format(destination, human_size(destination.stat().st_size)), "bold green")
+    return "downloaded"
+
+
+def _ask_prompt(reporter, prompt_text: str, choices=None, default: Optional[str] = None) -> str:
+    ask_fn = getattr(reporter, "ask", None)
+    if callable(ask_fn):
+        return ask_fn(prompt_text, choices=choices, default=default)
+    return Prompt.ask(prompt_text, choices=choices, default=default)
+
+
+def _choose_video_format_and_quality(info: dict, has_video: bool, has_audio: bool, qualities, opts: Options, reporter):
+    """Decide (mode: 'mp4'|'mp3', chosen_quality: Optional[VideoQuality]) for a web media entry."""
+    can_prompt = (not opts.in_batch) and (
+        opts.interactive or (opts.media_choice is None and opts.quality is None and sys.stdin.isatty())
+    )
+    if opts.media_choice == "mp3":
+        return "mp3", None
+    if not has_video and has_audio:
+        return "mp3", None
+
+    mode = opts.media_choice or "mp4"
+    if opts.media_choice is None and can_prompt and has_video and has_audio:
+        title = shorten(str(info.get("title") or "Video"), 60)
+        site = info.get("extractor_key") or info.get("extractor") or "Web"
+        dur = _format_duration(info.get("duration"))
+        panel = Text()
+        panel.append("  Title:  ", style="dim")
+        panel.append(title + "\n", style="bold white")
+        panel.append("  Source: ", style="dim")
+        panel.append("{0} · {1}\n\n".format(site, dur), style="white")
+        panel.append("  [1] ", style="bold cyan")
+        panel.append("Video (MP4) — choose supported quality\n", style="white")
+        panel.append("  [2] ", style="bold cyan")
+        panel.append("Audio Only (MP3)", style="white")
+        reporter.info(Panel(panel, title="Video detected", border_style="cyan", title_align="left"))
+        pick = _ask_prompt(reporter, "[bold]Download as [1] MP4 or [2] MP3[/]", choices=["1", "2"], default="1")
+        mode = "mp3" if pick == "2" else "mp4"
+
+    if mode == "mp3":
+        return "mp3", None
+
+    if not qualities:
+        return "mp4", None
+
+    if opts.quality:
+        q_raw = str(opts.quality).lower().rstrip("p")
+        if q_raw == "best":
+            return "mp4", qualities[0]
+        if q_raw.isdigit():
+            wanted = int(q_raw)
+            exact = [q for q in qualities if q.height == wanted]
+            if exact:
+                return "mp4", exact[0]
+            below = [q for q in qualities if q.height <= wanted]
+            return "mp4", (below[0] if below else qualities[-1])
+
+    if can_prompt and len(qualities) >= 1:
+        qgrid = Table.grid(padding=(0, 2))
+        qgrid.add_row(Text("OPT", style="bold"), Text("QUALITY", style="bold"), Text("SIZE", style="bold"), Text("DETAILS", style="bold"))
+        choice_ids = ["0"]
+        for idx, q in enumerate(qualities, 1):
+            choice_ids.append(str(idx))
+            qgrid.add_row(
+                Text("[{0}]".format(idx), style="bold cyan"),
+                Text(q.label, style="bold white"),
+                Text(human_size(q.size_bytes) if q.size_bytes else "~auto", style="white"),
+                Text(q.note or "MP4", style="dim"),
+            )
+        qgrid.add_row(Text("[0]", style="dim cyan"), Text("Best available", style="dim"), Text("auto", style="dim"), Text("", style="dim"))
+        reporter.info(Panel(qgrid, title="Supported MP4 qualities", border_style="cyan", title_align="left"))
+        qpick = _ask_prompt(reporter, "[bold]Select video quality[/]", choices=choice_ids, default="1")
+        if qpick == "0":
+            return "mp4", qualities[0]
+        return "mp4", qualities[int(qpick) - 1]
+
+    return "mp4", qualities[0]
+
+
+async def web_download_once(raw_url: str, opts: Options, reporter, depth: int = 0) -> str:
+    """
+    Universal web downloader:
+      1) Probe HTTP HEAD/Range: PDFs, ZIPs, docs & direct files download immediately.
+      2) Video/audio/streaming URLs: probe via yt-dlp -> ask MP4 vs MP3 -> select quality -> download.
+      3) Arbitrary HTML webpages: scan <video>, <audio>, <source>, og:video, .m3u8, PDF/file links.
+    """
+    url = normalize_web_url(raw_url)
+    reporter.say("[*] Inspecting URL: {0}".format(shorten(url, 70)), "dim")
+    probe = await _run_sync(probe_http_url, url)
+
+    if _is_direct_file_probe(probe, url):
+        return await download_http_file(probe, opts, reporter)
+
+    if _is_audio_probe(probe, url):
+        want_mp3 = (opts.media_choice == "mp3") and _url_ext(probe.final_url if probe else url) != ".mp3"
+        if probe is not None:
+            return await download_http_file(probe, opts, reporter, convert_mp3=want_mp3)
+
+    target_url = probe.final_url if probe else url
+    info = None
+    ytdlp_err = None
+    try:
+        info = await _extract_ytdlp_info(target_url, allow_playlist=False)
+    except Exception as exc:
+        ytdlp_err = exc
+
+    if isinstance(info, dict) and info.get("_type") == "playlist":
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            info = None
+        elif len(entries) == 1:
+            info = entries[0]
+        elif opts.interactive and not opts.in_batch and opts.media_choice is None:
+            ptitle = shorten(str(info.get("title") or "Playlist"), 55)
+            pmsg = Text()
+            pmsg.append("  Found {0} items in: ".format(len(entries)), style="white")
+            pmsg.append(ptitle + "\n", style="bold white")
+            pmsg.append("  [1] ", style="bold cyan")
+            pmsg.append("Download first item only\n", style="white")
+            pmsg.append("  [2] ", style="bold cyan")
+            pmsg.append("Download all {0} items".format(len(entries)), style="white")
+            reporter.info(Panel(pmsg, title="Playlist / Gallery", border_style="cyan", title_align="left"))
+            ppick = _ask_prompt(reporter, "[bold]Choose playlist option[/]", choices=["1", "2"], default="1")
+            if ppick == "2":
+                last_status = "downloaded"
+                for item in entries:
+                    item_url = item.get("webpage_url") or item.get("url")
+                    if item_url:
+                        last_status = await web_download_once(item_url, opts, reporter, depth=depth + 1)
+                return last_status
+            info = entries[0]
+        else:
+            info = entries[0]
+
+    if isinstance(info, dict):
+        has_ffmpeg = bool(shutil.which("ffmpeg"))
+        has_video, has_audio, qualities = summarize_ytdlp_formats(info, has_ffmpeg=has_ffmpeg, probe=probe)
+        mode, chosen_q = _choose_video_format_and_quality(info, has_video, has_audio, qualities, opts, reporter)
+
+        if (
+            probe is not None
+            and _is_video_probe(probe, url)
+            and _url_ext(probe.final_url, probe.disposition_name) in _VIDEO_EXTS
+            and (chosen_q is None or chosen_q.transcode_height is not None or mode == "mp3" or (len(qualities) <= 4 and qualities[0].note == "exact source file"))
+        ):
+            return await download_http_file(
+                probe, opts, reporter,
+                convert_mp3=(mode == "mp3"),
+                transcode_height=(chosen_q.transcode_height if chosen_q else None),
+            )
+
+        entry_url = info.get("webpage_url") or target_url
+        return await _download_ytdlp_entry(entry_url, info, mode, chosen_q, opts, reporter)
+
+    if probe is not None and _is_video_probe(probe, url):
+        has_ffmpeg = bool(shutil.which("ffmpeg"))
+        fake_info = {"title": os.path.splitext(_derive_http_filename(probe))[0], "ext": "mp4", "formats": []}
+        _, _, qualities = summarize_ytdlp_formats(fake_info, has_ffmpeg=has_ffmpeg, probe=probe)
+        mode, chosen_q = _choose_video_format_and_quality(fake_info, True, True, qualities, opts, reporter)
+        return await download_http_file(
+            probe, opts, reporter,
+            convert_mp3=(mode == "mp3"),
+            transcode_height=(chosen_q.transcode_height if chosen_q else None),
+        )
+
+    if depth < 1 and (probe is None or probe.content_type in {"text/html", "application/xhtml+xml", ""}):
+        candidates = await _run_sync(fetch_html_candidates, target_url)
+        if candidates:
+            if len(candidates) == 1:
+                return await web_download_once(candidates[0][1], opts, reporter, depth=depth + 1)
+            if not opts.in_batch and (opts.interactive or sys.stdin.isatty()):
+                grid = Table.grid(padding=(0, 2))
+                grid.add_row(Text("#", style="bold"), Text("TYPE", style="bold"), Text("FILE / RESOURCE", style="bold"))
+                shown = candidates[:25]
+                for idx, (kind, _u, label) in enumerate(shown, 1):
+                    grid.add_row(
+                        Text("[{0}]".format(idx), style="bold cyan"),
+                        Text(kind, style="green" if kind in {"VIDEO", "PDF"} else "cyan"),
+                        Text(shorten(label, 58), style="white"),
+                    )
+                reporter.info(Panel(grid, title="Media / files found on page", border_style="cyan", title_align="left"))
+                valid = [str(i) for i in range(1, len(shown) + 1)] + ["all"]
+                pick = _ask_prompt(reporter, "[bold]Pick number (or 'all')[/]", choices=valid, default="1")
+                if pick == "all":
+                    last = "downloaded"
+                    for _k, cand_url, _l in shown:
+                        last = await web_download_once(cand_url, opts, reporter, depth=depth + 1)
+                    return last
+                return await web_download_once(shown[int(pick) - 1][1], opts, reporter, depth=depth + 1)
+            return await web_download_once(candidates[0][1], opts, reporter, depth=depth + 1)
+
+    if ytdlp_err is not None:
+        raise TMediaError("Could not extract media or file from this URL: {0}".format(humanize_error(ytdlp_err)))
+    raise TMediaError("No downloadable media or file found at that URL.")
+
+
+async def process_web_link(raw_url: str, opts: Options, reporter) -> str:
+    try:
+        return await web_download_once(raw_url, opts, reporter)
+    except TMediaError as exc:
+        reporter.say("[!] Error: {0}".format(exc), "bold red")
+        return "failed"
+    except Exception as exc:
+        reporter.say("[!] Error: {0}".format(humanize_error(exc)), "bold red")
+        return "failed"
+
+
+# ---------------------------------------------------------------------------
 # 6. Download engines, atomic writes and metadata
 # ---------------------------------------------------------------------------
 
@@ -1972,6 +2992,8 @@ class Options:
     text_only: bool = False
     text_format: str = "md"
     in_batch: bool = False
+    media_choice: Optional[str] = None  # None | 'mp4' | 'mp3'
+    quality: Optional[str] = None       # None | '1080' | '720' | 'best'
 
 
 async def parallel_download(client, document, tmp: Path, size: int, reporter, task) -> bool:
@@ -2301,6 +3323,13 @@ class Reporter:
         finally:
             self.progress.start()
 
+    def ask(self, prompt_text: str, choices=None, default: Optional[str] = None) -> str:
+        self.progress.stop()
+        try:
+            return Prompt.ask(prompt_text, choices=choices, default=default)
+        finally:
+            self.progress.start()
+
     def info(self, renderable) -> None:
         self.progress.console.print(renderable)
 
@@ -2403,6 +3432,10 @@ def read_links(path: Path):
 async def direct_mode(client, opts: Options, url: Optional[str] = None) -> None:
     if url is None:
         url = Prompt.ask("[bold cyan]Paste a Telegram message / media URL[/]").strip()
+    if not opts.text_only and url.strip().lower().startswith(("http://", "https://")) and not is_telegram_url(url):
+        console.print(Text("[i] Website URL detected — using Universal Web Downloader.", style="cyan"))
+        await web_direct_mode(opts, url=url)
+        return
     try:
         link = parse_link(url)
     except TMediaError as exc:
@@ -2483,20 +3516,106 @@ async def text_only_mode(client, opts: Options) -> None:
         await direct_mode(client, text_opts, url=raw)
 
 
+async def web_direct_mode(opts: Options, url: Optional[str] = None) -> None:
+    if url is None:
+        url = Prompt.ask(
+            "[bold cyan]Paste any website / YouTube / video / audio / PDF / file URL (or .txt batch path)[/]"
+        ).strip().strip("\"'")
+    if not url:
+        return
+    if "://" not in url:
+        candidate = Path(url).expanduser()
+        if candidate.is_file():
+            await web_batch_mode(opts, batch_file=candidate)
+            return
+    with Reporter(console, opts.workers) as reporter:
+        await process_web_link(url, opts, reporter)
+
+
+async def web_batch_mode(opts: Options, batch_file: Optional[Path] = None) -> None:
+    if batch_file is None:
+        batch_file = pick_txt_file()
+        if batch_file is None:
+            return
+    batch_file = batch_file.expanduser()
+    if not batch_file.is_file():
+        console.print(Text("[!] Error: batch file not found: {0}".format(batch_file), style="bold red"))
+        return
+    try:
+        raw_lines = batch_file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError as exc:
+        console.print(Text("[!] Error: Cannot read '{0}': {1}".format(batch_file, humanize_error(exc)), style="bold red"))
+        return
+
+    urls = []
+    seen = set()
+    for line in raw_lines:
+        txt = line.strip()
+        if not txt or txt.startswith("#") or txt in seen:
+            continue
+        seen.add(txt)
+        urls.append(txt)
+    if not urls:
+        console.print(Text("[!] No URLs found in {0}".format(batch_file), style="yellow"))
+        return
+
+    batch_opts = dataclass_replace(opts, in_batch=True)
+    with Reporter(console, opts.workers) as reporter:
+        reporter.say("[i] Loaded {0} web URL(s) from {1}".format(len(urls), batch_file), "cyan")
+        reporter.start_overall(len(urls))
+        totals = {"downloaded": 0, "skipped": 0, "failed": 0}
+        for u in urls:
+            totals[await process_web_link(u, batch_opts, reporter)] += 1
+            reporter.advance_overall()
+        summary = Text()
+        summary.append("  Downloaded: ", style="white")
+        summary.append(str(totals["downloaded"]), style="bold green")
+        summary.append("    Skipped: ", style="white")
+        summary.append(str(totals["skipped"]), style="bold yellow")
+        summary.append("    Failed: ", style="white")
+        summary.append(str(totals["failed"]), style="bold red")
+        reporter.info(Panel(summary, title="Web batch summary", border_style="cyan", title_align="left"))
+
+
+async def web_menu_loop(opts: Options) -> None:
+    while True:
+        menu = Text()
+        menu.append("  [1] ", style="bold cyan")
+        menu.append("Download Any Website / Video / Audio / PDF / File URL\n", style="white")
+        menu.append("  [2] ", style="bold cyan")
+        menu.append("Download Web URLs from a Text File (Batch)\n", style="white")
+        menu.append("  [0] ", style="dim cyan")
+        menu.append("Exit\n", style="dim")
+        console.print(Panel(menu, title="Universal Web Downloader", border_style="cyan", title_align="left"))
+        choice = Prompt.ask("[bold]Select an option[/]", choices=["0", "1", "2"], default="1")
+        if choice == "0":
+            console.print(Text("[+] Bye!", style="bold cyan"))
+            return
+        try:
+            if choice == "1":
+                await web_direct_mode(opts)
+            else:
+                await web_batch_mode(opts)
+        except KeyboardInterrupt:
+            console.print(Text("[i] Returning to the menu.", style="yellow"))
+
+
 async def menu_loop(client, opts: Options) -> None:
     while True:
         menu = Text()
         menu.append("  [1] ", style="bold cyan")
-        menu.append("Download Media via Direct Link\n", style="white")
+        menu.append("Download Media via Direct Link (Telegram)\n", style="white")
         menu.append("  [2] ", style="bold cyan")
         menu.append("Download Media from a Text File (Batch Mode)\n", style="white")
         menu.append("  [3] ", style="bold cyan")
         menu.append("Download Text Only (Formatted .md File)\n", style="white")
+        menu.append("  [4] ", style="bold cyan")
+        menu.append("Download from Any Website / URL (Video, Audio, PDF, File)\n", style="white")
         menu.append("  [0] ", style="dim cyan")
         menu.append("Exit\n", style="dim")
         console.print(Panel(menu, title="Main Menu", border_style="cyan", title_align="left"))
 
-        choice = Prompt.ask("[bold]Select an option[/]", choices=["0", "1", "2", "3"], default="1")
+        choice = Prompt.ask("[bold]Select an option[/]", choices=["0", "1", "2", "3", "4"], default="1")
         if choice == "0":
             console.print(Text("[+] Bye!", style="bold cyan"))
             return
@@ -2505,8 +3624,10 @@ async def menu_loop(client, opts: Options) -> None:
                 await direct_mode(client, opts)
             elif choice == "2":
                 await batch_mode(client, opts)
-            else:
+            elif choice == "3":
                 await text_only_mode(client, opts)
+            else:
+                await web_direct_mode(opts)
         except KeyboardInterrupt:
             console.print(Text("[i] Returning to the main menu.", style="yellow"))
 
@@ -2526,6 +3647,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  tmedia                                   interactive menu\n"
             "  tmedia -l https://t.me/c/1234567890/42  one private-channel post\n"
             "  tmedia -t -l https://t.me/channel/123   text only as .md (exact format & context name)\n"
+            "  tmedia -l https://youtu.be/VIDEO_ID     any website/YouTube (MP4 quality or MP3)\n"
+            "  tmedia -l https://example.com/book.pdf  any direct file / PDF / ZIP (no Telegram needed)\n"
+            "  tmedia --web                            standalone Web Downloader menu\n"
             "  tmedia -b ~/links.txt                   batch (no GUI picker)\n"
             "  tmedia -o ~/Videos -j 3                 3 concurrent batch links\n"
             "  tmedia --doctor                         offline credential/session check\n"
@@ -2544,6 +3668,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-w", "--workers", type=int, default=DEFAULT_WORKERS, metavar="N", help="parallel connections per large file (default: 4)")
     parser.add_argument("-t", "--text", action="store_true", help="download post text only as formatted .md (context-named file)")
     parser.add_argument("--text-format", choices=("md", "txt", "plain"), default="md", help="output format for text downloads: md (default formatted Markdown), txt, or plain raw text")
+    web_grp = parser.add_argument_group("universal web / video / file downloader (v1.5)")
+    web_grp.add_argument("--web", action="store_true", help="open/force Web Downloader mode (skips Telegram login)")
+    media_pick = web_grp.add_mutually_exclusive_group()
+    media_pick.add_argument("--mp4", action="store_true", help="download web video as MP4 without asking MP4 vs MP3")
+    media_pick.add_argument("--mp3", action="store_true", help="extract/download audio as MP3 without asking")
+    web_grp.add_argument("-q", "--quality", metavar="Q", default=None, help="preferred video height (e.g. 1080, 720, 480, or best)")
     parser.add_argument("--no-parallel", action="store_true", help="always use Telethon's single-stream downloader")
     collision = parser.add_mutually_exclusive_group()
     collision.add_argument("--overwrite", action="store_true", help="always overwrite an existing file")
@@ -2585,6 +3715,23 @@ def build_options(args) -> Options:
         interactive=not (args.link or args.batch),
         text_only=bool(getattr(args, "text", False)),
         text_format=getattr(args, "text_format", "md") or "md",
+        media_choice="mp3" if getattr(args, "mp3", False) else ("mp4" if getattr(args, "mp4", False) else None),
+        quality=getattr(args, "quality", None),
+    )
+
+
+def _batch_is_pure_web(batch_file: Path) -> bool:
+    try:
+        lines = [
+            ln.strip()
+            for ln in batch_file.expanduser().read_text(encoding="utf-8-sig", errors="replace").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+    except OSError:
+        return False
+    return bool(lines) and all(
+        ln.lower().startswith(("http://", "https://")) and not is_telegram_url(ln)
+        for ln in lines
     )
 
 
@@ -2592,6 +3739,20 @@ async def run(args) -> int:
     opts = build_options(args)
     if not args.no_banner:
         print_banner()
+
+    # Non-Telegram URLs and --web never wait for Telegram login or MTProto!
+    if (
+        getattr(args, "web", False)
+        or (args.link and not is_telegram_url(args.link))
+        or (args.batch and _batch_is_pure_web(Path(args.batch)))
+    ):
+        if args.link:
+            await web_direct_mode(opts, url=args.link)
+        elif args.batch:
+            await web_batch_mode(opts, batch_file=Path(args.batch))
+        else:
+            await web_menu_loop(opts)
+        return 0
 
     creds = load_credentials(args)
     session_note = auto_import_session()

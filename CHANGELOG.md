@@ -4,6 +4,31 @@ All notable changes to tmedia are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [1.5.0] — 2026-11-19
+
+### Added — Universal Website, Video/Audio & Direct File Downloader
+- **Main Menu `[4] Download from Any Website / URL (Video, Audio, PDF, File)`**
+  and standalone **`--web`** mode (plus automatic routing whenever `-l` or `-b`
+  contains non-Telegram `http(s)://` URLs — **zero Telegram login needed**).
+- **Direct HTTP/HTTPS file downloader (`probe_http_url` + `download_http_file`)**:
+  uses `HEAD` + `Range GET` fallback + cookie jar + `Content-Disposition` parsing
+  to download `.pdf`, `.zip`, documents, images, and raw binaries atomically with
+  a Rich progress bar (including Dropbox `?dl=1` normalization).
+- **Interactive video/audio inspector (`summarize_ytdlp_formats` +
+  `_choose_video_format_and_quality`)**: powered by `yt-dlp` (with graceful
+  fallback for raw `.mp4` streams via `ffprobe`/`ffmpeg`), detects video vs
+  audio, lets the user choose **`[1] MP4`** vs **`[2] MP3`**, lists all
+  supported MP4 qualities (`2160p 4K`, `1080p FullHD`, `720p HD`, `480p`, `360p`,
+  etc.) with estimated sizes, and supports `--mp4`, `--mp3`, and `-q / --quality`
+  for non-interactive automation.
+- **Arbitrary webpage media/file scanner (`extract_html_media_candidates` +
+  `fetch_html_candidates`)**: parses `<video>`, `<audio>`, `<source>`,
+  `og:video` / `twitter:player:stream`, `.m3u8` / `.mpd`, inline JSON URLs, and
+  `.pdf` / `.zip` links on general websites (including downloader/embed pages).
+- Updated `install_tmedia.sh`, `upgrade_tmedia.sh`, `assets/setup_termux.sh`,
+  `assets/setup_windows.ps1`, CI, and `--doctor` to include `yt-dlp` and
+  report/install optional `ffmpeg`.
+
 ## [1.4.1] — 2026-11-19
 
 ### Changed

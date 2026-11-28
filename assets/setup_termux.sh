@@ -10,7 +10,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-readonly TM_VERSION="1.1.0"
+readonly TM_VERSION="1.5.0"
 APP_DIR="$HOME/.tmedia"
 VENV_DIR="$APP_DIR/venv"
 APP_PY="$APP_DIR/tmedia.py"
@@ -48,15 +48,18 @@ fi
 PY="$VENV_DIR/bin/python"
 
 # ---------------------------------------------------------------- deps
-step "Installing Python dependencies (Telethon, rich, cryptg) ..."
+step "Installing Python dependencies (Telethon, rich, yt-dlp, cryptg) ..."
 if ! env PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
         "$PY" -m pip install --quiet --no-input --disable-pip-version-check \
-        "Telethon>=1.36,<2" "rich>=13,<15"; then
-    fail "Could not install Telethon / rich (check your network)."
+        "Telethon>=1.36,<2" "rich>=13,<15" "yt-dlp"; then
+    fail "Could not install Telethon / rich / yt-dlp (check your network)."
 fi
 if ! env PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
         "$PY" -m pip install --quiet --no-input --disable-pip-version-check "cryptg>=0.4"; then
     printf '    [i] cryptg unavailable on this device (optional accelerator) - continuing\n'
+fi
+if ! command -v ffmpeg >/dev/null 2>&1 && command -v pkg >/dev/null 2>&1; then
+    pkg install -y ffmpeg >/dev/null 2>&1 || printf '    [i] ffmpeg optional (install via: pkg install ffmpeg)\n'
 fi
 
 # ---------------------------------------------------------------- source
