@@ -151,6 +151,71 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
         saveSettings(_ui.value.settings)
     }
 
+    fun setMtprotoWorkers(workers: Int) {
+        _ui.update { it.copy(settings = it.settings.copy(mtprotoWorkers = workers.coerceIn(1, 8))) }
+        saveSettings(_ui.value.settings)
+    }
+
+    fun downloadTelegramSingleMedia(result: InspectResult) {
+        _ui.update { it.copy(inspectResult = null) }
+        enqueueDownload(
+            rawUrl = result.url,
+            title = result.filename.ifBlank { result.title },
+            kind = "telegram_media",
+            mediaMode = "mp4",
+            qualityHeight = 0,
+            formatId = ""
+        )
+    }
+
+    fun downloadTelegramText(result: InspectResult) {
+        _ui.update { it.copy(inspectResult = null) }
+        enqueueDownload(
+            rawUrl = result.url,
+            title = result.textFilename.ifBlank { "telegram_post.md" },
+            kind = "telegram_text",
+            mediaMode = "mp4",
+            qualityHeight = 0,
+            formatId = ""
+        )
+    }
+
+    fun downloadTelegramAlbumAll(result: InspectResult, includeText: Boolean = false) {
+        _ui.update { it.copy(inspectResult = null, activeTab = MainTab.TASKS) }
+        if (result.albumItems.isNotEmpty()) {
+            result.albumItems.forEach { item ->
+                enqueueDownload(
+                    rawUrl = result.url,
+                    title = item.filename,
+                    kind = "telegram_media",
+                    mediaMode = "mp4",
+                    qualityHeight = 0,
+                    formatId = "",
+                    albumMsgId = item.messageId
+                )
+            }
+        } else {
+            enqueueDownload(
+                rawUrl = result.url,
+                title = result.filename.ifBlank { result.title },
+                kind = "telegram_media",
+                mediaMode = "mp4",
+                qualityHeight = 0,
+                formatId = ""
+            )
+        }
+        if (includeText && result.hasText) {
+            enqueueDownload(
+                rawUrl = result.url,
+                title = result.textFilename.ifBlank { "telegram_post.md" },
+                kind = "telegram_text",
+                mediaMode = "mp4",
+                qualityHeight = 0,
+                formatId = ""
+            )
+        }
+    }
+
     fun inspectAndHandleUrl(rawOverride: String? = null) {
         val target = (rawOverride ?: _ui.value.urlInput).trim()
         if (target.isEmpty()) {
@@ -302,7 +367,8 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
         kind: String,
         mediaMode: String,
         qualityHeight: Int,
-        formatId: String
+        formatId: String,
+        albumMsgId: Int = 0
     ) {
         val taskId = UUID.randomUUID().toString()
         val cancelFlag = AtomicBoolean(false)
@@ -356,7 +422,9 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
                     formatId = formatId,
                     textFormat = _ui.value.settings.textFormat,
                     progressBridge = bridge,
-                    cancelFlag = cancelFlag
+                    cancelFlag = cancelFlag,
+                    workers = _ui.value.settings.mtprotoWorkers,
+                    albumMsgId = albumMsgId
                 )
                 if (!res.ok) {
                     val finalState = if (cancelFlag.get()) TaskState.CANCELLED else TaskState.FAILED
@@ -517,7 +585,8 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
         themeId = AppThemeId.fromKey(prefs.getString("theme_id", "obsidian")),
         textFormat = prefs.getString("text_format", "md") ?: "md",
         preferredQuality = prefs.getInt("pref_quality", 0),
-        autoAskFormat = prefs.getBoolean("auto_ask_format", true)
+        autoAskFormat = prefs.getBoolean("auto_ask_format", true),
+        mtprotoWorkers = prefs.getInt("mtproto_workers", 4).coerceIn(1, 8)
     )
 
     private fun saveSettings(s: AppSettings) {
@@ -526,6 +595,7 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
             .putString("text_format", s.textFormat)
             .putInt("pref_quality", s.preferredQuality)
             .putBoolean("auto_ask_format", s.autoAskFormat)
+            .putInt("mtproto_workers", s.mtprotoWorkers)
             .apply()
     }
 

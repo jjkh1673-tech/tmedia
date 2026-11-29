@@ -402,17 +402,28 @@ fun DownloadScreen(
             containerColor = p.surface,
             contentColor = p.ink
         ) {
-            if (inspected.kind == "video") {
-                VideoPickerSheetContent(
-                    result = inspected,
-                    onPick = { mode, quality -> vm.startVideoDownload(inspected, mode, quality) }
-                )
-            } else if (inspected.kind == "html_gallery") {
-                HtmlGallerySheetContent(
-                    result = inspected,
-                    onPickSingle = { vm.startHtmlCandidate(it) },
-                    onPickAll = { vm.startAllHtmlCandidates(inspected.htmlItems) }
-                )
+            when (inspected.kind) {
+                "telegram_post" -> {
+                    TelegramPostSheetContent(
+                        result = inspected,
+                        onDownloadMedia = { vm.downloadTelegramSingleMedia(inspected) },
+                        onDownloadText = { vm.downloadTelegramText(inspected) },
+                        onDownloadAlbum = { includeText -> vm.downloadTelegramAlbumAll(inspected, includeText) }
+                    )
+                }
+                "video" -> {
+                    VideoPickerSheetContent(
+                        result = inspected,
+                        onPick = { mode, quality -> vm.startVideoDownload(inspected, mode, quality) }
+                    )
+                }
+                "html_gallery" -> {
+                    HtmlGallerySheetContent(
+                        result = inspected,
+                        onPickSingle = { vm.startHtmlCandidate(it) },
+                        onPickAll = { vm.startAllHtmlCandidates(inspected.htmlItems) }
+                    )
+                }
             }
         }
     }
@@ -432,6 +443,127 @@ private fun CapabilityTile(
         Text(title, style = MaterialTheme.typography.titleMedium, color = p.ink)
         Spacer(Modifier.height(4.dp))
         Text(detail, style = MaterialTheme.typography.labelMedium, color = p.inkMuted)
+    }
+}
+
+@Composable
+private fun TelegramPostSheetContent(
+    result: InspectResult,
+    onDownloadMedia: () -> Unit,
+    onDownloadText: () -> Unit,
+    onDownloadAlbum: (includeText: Boolean) -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val albumCount = result.albumItems.size
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 8.dp)
+            .padding(bottom = 26.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StudioTag(label = if (albumCount > 1) "Album • $albumCount files" else "Telegram Post")
+            if (result.site.isNotBlank()) {
+                StudioTag(label = result.site, color = p.inkMuted, softBg = p.surfaceElevated)
+            }
+        }
+
+        StudioCard(elevated = true) {
+            Text(
+                text = result.filename.ifBlank { result.title },
+                style = MaterialTheme.typography.titleMedium,
+                color = p.ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "${formatBytes(result.sizeBytes)} • ${result.mimeType.ifBlank { "original binary" }}",
+                style = MaterialTheme.typography.labelMedium,
+                color = p.inkMuted
+            )
+        }
+
+        if (result.hasText && result.preview.isNotBlank()) {
+            StudioCard {
+                Text(
+                    text = "Caption / Post Text (${result.textFilename})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = p.accent,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = result.preview,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = p.ink,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (albumCount > 1) {
+            Button(
+                onClick = { onDownloadAlbum(false) },
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentOn)
+            ) {
+                Text("Download All $albumCount Album Files", fontWeight = FontWeight.SemiBold)
+            }
+            if (result.hasText) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = { onDownloadAlbum(true) },
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, p.border),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = p.ink)
+                    ) { Text("Album + .md") }
+                    OutlinedButton(
+                        onClick = onDownloadText,
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, p.border),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = p.accent)
+                    ) { Text("Text Only (.md)") }
+                }
+            }
+        } else {
+            Button(
+                onClick = onDownloadMedia,
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentOn)
+            ) {
+                Text("Download Original File", fontWeight = FontWeight.SemiBold)
+            }
+            if (result.hasText) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = onDownloadText,
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, p.border),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = p.accent)
+                    ) { Text("Save Text (.md)") }
+                    OutlinedButton(
+                        onClick = { onDownloadAlbum(true) },
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, p.border),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = p.ink)
+                    ) { Text("Both (File + .md)") }
+                }
+            }
+        }
     }
 }
 

@@ -41,6 +41,13 @@ data class HtmlCandidateItem(
     val filename: String
 )
 
+data class TelegramAlbumItem(
+    val messageId: Int,
+    val filename: String,
+    val sizeBytes: Long?,
+    val mimeType: String
+)
+
 data class InspectResult(
     val ok: Boolean,
     val error: String? = null,
@@ -53,10 +60,13 @@ data class InspectResult(
     val sizeBytes: Long? = null,
     val mimeType: String = "",
     val preview: String = "",
+    val textFilename: String = "",
+    val hasText: Boolean = false,
     val hasVideo: Boolean = false,
     val hasAudio: Boolean = false,
     val qualities: List<VideoQualityOption> = emptyList(),
-    val htmlItems: List<HtmlCandidateItem> = emptyList()
+    val htmlItems: List<HtmlCandidateItem> = emptyList(),
+    val albumItems: List<TelegramAlbumItem> = emptyList()
 )
 
 enum class TaskState {
@@ -98,7 +108,8 @@ data class AppSettings(
     val themeId: AppThemeId = AppThemeId.OBSIDIAN,
     val textFormat: String = "md",
     val preferredQuality: Int = 0,
-    val autoAskFormat: Boolean = true
+    val autoAskFormat: Boolean = true,
+    val mtprotoWorkers: Int = 4
 )
 
 data class DoctorStats(

@@ -108,6 +108,37 @@ fun ThemesSettingsScreen(
 
             Spacer(Modifier.height(16.dp))
 
+            Text("Parallel MTProto Workers", style = MaterialTheme.typography.titleMedium, color = p.ink)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Concurrent 256 KiB chunk streams for large Telegram files (with automatic fallback).",
+                style = MaterialTheme.typography.labelMedium,
+                color = p.inkMuted
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(1, 2, 4, 8).forEach { w ->
+                    val active = ui.settings.mtprotoWorkers == w
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) p.accentSoft else p.surfaceElevated)
+                            .border(1.dp, if (active) p.accent else p.border, RoundedCornerShape(10.dp))
+                            .clickable { vm.setMtprotoWorkers(w) }
+                            .padding(horizontal = 14.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            "${w}x",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (active) p.accent else p.inkMuted,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,

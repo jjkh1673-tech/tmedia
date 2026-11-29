@@ -5,6 +5,7 @@ import com.chaquo.python.Python
 import com.tmedia.app.model.DoctorStats
 import com.tmedia.app.model.HtmlCandidateItem
 import com.tmedia.app.model.InspectResult
+import com.tmedia.app.model.TelegramAlbumItem
 import com.tmedia.app.model.TelegramStatus
 import com.tmedia.app.model.VideoQualityOption
 import kotlinx.coroutines.Dispatchers
@@ -103,6 +104,21 @@ object PythonBridge {
                 )
             }
         }
+        val albumItems = mutableListOf<TelegramAlbumItem>()
+        val aArr = j.optJSONArray("album_items")
+        if (aArr != null) {
+            for (i in 0 until aArr.length()) {
+                val o = aArr.getJSONObject(i)
+                albumItems.add(
+                    TelegramAlbumItem(
+                        messageId = o.optInt("message_id"),
+                        filename = o.optString("filename"),
+                        sizeBytes = if (o.isNull("size_bytes")) null else o.optLong("size_bytes"),
+                        mimeType = o.optString("mime_type")
+                    )
+                )
+            }
+        }
         InspectResult(
             ok = true,
             kind = j.optString("kind"),
@@ -114,10 +130,13 @@ object PythonBridge {
             sizeBytes = if (j.isNull("size_bytes")) null else j.optLong("size_bytes"),
             mimeType = j.optString("mime_type", j.optString("content_type")),
             preview = j.optString("preview"),
+            textFilename = j.optString("text_filename"),
+            hasText = j.optBoolean("has_text"),
             hasVideo = j.optBoolean("has_video"),
             hasAudio = j.optBoolean("has_audio"),
             qualities = quals,
-            htmlItems = htmlItems
+            htmlItems = htmlItems,
+            albumItems = albumItems
         )
     }
 
@@ -129,7 +148,9 @@ object PythonBridge {
         formatId: String,
         textFormat: String,
         progressBridge: DownloadProgressBridge,
-        cancelFlag: AtomicBoolean
+        cancelFlag: AtomicBoolean,
+        workers: Int = 4,
+        albumMsgId: Int = 0
     ): PythonDownloadResult = withContext(Dispatchers.IO) {
         val raw = module().callAttr(
             "execute_download",
@@ -140,7 +161,9 @@ object PythonBridge {
             formatId,
             textFormat,
             progressBridge,
-            cancelFlag
+            cancelFlag,
+            workers,
+            albumMsgId
         ).toString()
         val j = JSONObject(raw)
         if (!j.optBoolean("ok")) {

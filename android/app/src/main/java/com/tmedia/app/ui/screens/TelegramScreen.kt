@@ -166,6 +166,12 @@ fun TelegramScreen(
                         Text("my.telegram.org", color = p.accent)
                     }
                 }
+                Text(
+                    "One-time setup (~60s): 1) Sign in at my.telegram.org  2) Open 'API development tools'  3) Paste api_id + api_hash below (saved locally).",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = p.inkMuted
+                )
+                Spacer(Modifier.height(10.dp))
 
                 val tfColors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = p.accent,

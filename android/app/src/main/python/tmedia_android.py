@@ -2,13 +2,28 @@
 """
 tmedia_android.py -- Chaquopy Python 3.11 engine for the tmedia Android app.
 
-Runs inside the APK on both 32-bit (armeabi-v7a) and 64-bit (arm64-v8a):
-  * Real Telethon MTProto single-account client (public/private /c/, t.me/s/,
-    tg://, folders, archived+saved dialogs, Saved Messages forwards, ?comment=,
-    grouped_id album anchors, WebPage/Game/PaidMedia).
-  * Text-only formatted Markdown (.md) export with UTF-16 entities + context naming.
-  * Universal Web Downloader (PDF/ZIP/files via HEAD+Range, yt-dlp MP4/MP3 +
-    adaptive stream split ready for Kotlin FFmpegKit muxing, and HTML scanner).
+100% feature parity with tmedia CLI v1.5.0:
+  * Single-account Telethon MTProto resolver:
+      - public t.me/<user>/<id>, t.me/s/<user>/<id>, forum topics, ?single
+      - private t.me/c/<id>/<id>, t.me/c/<id>/<topic>/<id>, tg://resolve, tg://privatepost
+      - GetChannels(InputChannel(id, 0)), GetChats, GetDialogFiltersRequest,
+        active + archived (folder=1) + monoforum dialogs, GetSavedDialogsRequest,
+        GetLeftChannelsRequest diagnostics, channels.GetMessages fallback,
+        Saved Messages ('me') forward recovery, ?comment= linked discussion groups,
+        grouped_id album sibling resolution & full multi-item album extraction
+      - MessageMediaWebPage, MessageMediaGame, MessageMediaPaidMedia unwrapping
+      - Parallel strided iter_download + os.pwrite chunk writer with automatic
+        download_media fallback and message timestamp mtime restoration
+      - Portable .tar.gz profile export/import (zero re-login across PC & Android)
+  * Formatted Text-Only (.md / .txt / plain) exporter:
+      - Exact UTF-16 entity reconstruction (Bold, CommonMark *Italic*, Strike,
+        Spoiler, Code, Fenced Pre + language, Multi-line Blockquote, Links,
+        Mentions) + context-aware filename detection (Unicode/Bengali & code)
+  * Universal Web Downloader (zero Telegram login needed):
+      - Direct HTTP/HTTPS files (HEAD + Range GET + Content-Disposition + Dropbox)
+      - Video & Social extractor via yt-dlp (MP4 qualities up to 4K + MP3 audio
+        via Kotlin FFmpegKit + adaptive video/audio lossless muxing)
+      - Arbitrary HTML page media/PDF/ZIP/stream scanner
 """
 
 from __future__ import annotations
@@ -16,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import http.cookiejar
 import json
+import math
 import mimetypes
 import os
 import posixpath
@@ -30,7 +46,7 @@ from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Optional
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
@@ -39,6 +55,7 @@ import telethon.errors as tg_errors
 from telethon.tl import types
 
 __version__ = "1.5.0"
+CHUNK_SIZE = 256 * 1024
 
 HOME_DIR = Path(os.environ.get("HOME") or os.path.expanduser("~"))
 CONFIG_DIR = HOME_DIR / ".config" / "tmedia"
@@ -89,6 +106,12 @@ _DIRECT_MIME_PREFIXES = (
     "image/",
 )
 
+_GENERIC_OPENERS = {
+    "hi", "hello", "hey", "hey guys", "hey everyone", "hello everyone",
+    "assalamu alaikum", "update", "important", "note", "notice", "read this",
+    "new post", "announcement",
+}
+
 
 class TMediaError(Exception):
     """User-facing error."""
@@ -99,7 +122,7 @@ def ensure_dirs() -> None:
     STAGING_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def humanize_error(exc: Exception) -> str:
+def humanize_error(exc: BaseException) -> str:
     if isinstance(exc, TMediaError):
         return str(exc)
     name = type(exc).__name__
@@ -209,6 +232,8 @@ def parse_link(raw: str) -> dict:
         raise TMediaError("Channel invite links cannot download posts directly; open a post link instead.")
     if segs[0].lower() == "s" and len(segs) >= 2:
         segs = segs[1:]
+    if len(segs) >= 3 and segs[1].lower() == "s":
+        raise TMediaError("Telegram Stories cannot be downloaded via message links.")
     qs = parse_qs(p.query)
     comment_id = int(qs["comment"][0]) if qs.get("comment") and qs["comment"][0].isdigit() else None
     topic_hint = int(qs["thread"][0]) if qs.get("thread") and qs["thread"][0].isdigit() else None
@@ -231,13 +256,13 @@ def parse_link(raw: str) -> dict:
             }
         raise TMediaError("Invalid private Telegram post link.")
 
-    if len(segs) >= 2 and segs[1].isdigit():
+    if len(segs) == 2 and segs[1].isdigit():
         return {
             "raw": raw, "entity": segs[0].lstrip("@"), "channel_id": None,
             "message_id": int(segs[1]), "topic_id": topic_hint, "comment_id": comment_id,
             "kind": "public", "single": single,
         }
-    if len(segs) >= 3 and segs[1].isdigit() and segs[2].isdigit():
+    if len(segs) == 3 and segs[1].isdigit() and segs[2].isdigit():
         return {
             "raw": raw, "entity": segs[0].lstrip("@"), "channel_id": None,
             "message_id": int(segs[2]), "topic_id": int(segs[1]), "comment_id": comment_id,
@@ -443,49 +468,148 @@ def logout_telegram() -> str:
     return json.dumps({"ok": True})
 
 
-async def _resolve_private_chat(client: TelegramClient, link: dict):
-    cid = link["channel_id"]
-    candidates = [link["entity"], types.PeerChannel(cid)]
-    if cid:
-        candidates.append(types.PeerChat(cid))
-    for cand in candidates:
+# ---------------------------------------------------------------------------
+# Deep Single-Account Peer, Comment, Saved Forward & Album Resolution
+# ---------------------------------------------------------------------------
+
+
+async def _find_in_folders(client: TelegramClient, channel_id: int) -> Optional[object]:
+    try:
+        result = await client(functions.messages.GetDialogFiltersRequest())
+    except Exception:
+        return None
+    filters = getattr(result, "filters", result) if result is not None else ()
+    for item in filters or ():
+        for peer in tuple(getattr(item, "pinned_peers", ()) or ()) + tuple(getattr(item, "include_peers", ()) or ()):
+            if getattr(peer, "channel_id", None) == channel_id:
+                access_hash = getattr(peer, "access_hash", 0)
+                if access_hash:
+                    try:
+                        res = await client(
+                            functions.channels.GetChannelsRequest(
+                                id=[types.InputChannel(channel_id, access_hash)]
+                            )
+                        )
+                        for chat in getattr(res, "chats", None) or []:
+                            if getattr(chat, "id", None) == channel_id:
+                                return chat
+                    except Exception:
+                        return peer
+    return None
+
+
+async def _find_in_saved_dialogs(client: TelegramClient, channel_id: int) -> Optional[object]:
+    try:
+        result = await client(
+            functions.messages.GetSavedDialogsRequest(
+                offset_date=None,
+                offset_id=0,
+                offset_peer=types.InputPeerEmpty(),
+                limit=100,
+                hash=0,
+            )
+        )
+        for chat in getattr(result, "chats", None) or []:
+            if getattr(chat, "id", None) == channel_id:
+                return chat
+    except Exception:
+        pass
+    return None
+
+
+async def _was_left_channel(client: TelegramClient, channel_id: int) -> bool:
+    try:
+        result = await client(functions.channels.GetLeftChannelsRequest(offset=0))
+        for chat in getattr(result, "chats", None) or []:
+            if getattr(chat, "id", None) == channel_id:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+async def resolve_private_chat(client: TelegramClient, channel_id: int) -> object:
+    peer_id = int("-100" + str(channel_id))
+    for candidate in (peer_id, types.PeerChannel(channel_id), types.PeerChat(channel_id), channel_id):
+        for resolver in (client.get_input_entity, client.get_entity):
+            try:
+                return await resolver(candidate)
+            except Exception:
+                pass
+
+    saw_private = False
+    try:
+        result = await client(
+            functions.channels.GetChannelsRequest(id=[types.InputChannel(channel_id, 0)])
+        )
+        for chat in getattr(result, "chats", None) or []:
+            if getattr(chat, "id", None) == channel_id:
+                return chat
+    except Exception as exc:
+        if type(exc).__name__ in {"ChannelPrivateError", "ChatForbiddenError", "UserNotParticipantError"}:
+            saw_private = True
+
+    try:
+        result = await client(functions.messages.GetChatsRequest(id=[channel_id]))
+        for chat in getattr(result, "chats", None) or []:
+            if getattr(chat, "id", None) == channel_id:
+                return chat
+    except Exception:
+        pass
+
+    found = await _find_in_folders(client, channel_id)
+    if found is not None:
+        return found
+
+    for kwargs in ({}, {"folder": 1}):
         try:
-            ent = await client.get_input_entity(cand)
-            if ent is not None:
-                return ent
+            async for dialog in client.iter_dialogs(**kwargs):
+                entity = dialog.entity
+                if getattr(entity, "id", None) == channel_id:
+                    return entity
+                if getattr(entity, "linked_monoforum_id", None) == channel_id:
+                    try:
+                        return await client.get_entity(types.PeerChannel(channel_id))
+                    except Exception:
+                        pass
         except Exception:
             pass
+
+    found = await _find_in_saved_dialogs(client, channel_id)
+    if found is not None:
+        return found
+
+    if await _was_left_channel(client, channel_id):
+        raise TMediaError(
+            "Your account left private channel {0}. Rejoin it in Telegram with this account and retry.".format(channel_id)
+        )
+    if saw_private:
+        raise TMediaError(
+            "Your account is not a member of private channel {0}. Join it in Telegram first (or forward the post to Saved Messages), then retry.".format(channel_id)
+        )
+    raise TMediaError(
+        "Your account cannot access private channel {0} (not a member, or link invalid). Join it in Telegram (or forward the post to Saved Messages) and retry.".format(channel_id)
+    )
+
+
+async def _fetch_from_entity(client: TelegramClient, entity, message_id: int):
+    message = await client.get_messages(entity, ids=message_id)
+    if message is not None:
+        return message
     try:
-        res = await client(functions.channels.GetChannelsRequest(id=[types.InputChannel(cid, 0)]))
-        if getattr(res, "chats", None):
-            return res.chats[0]
+        input_entity = await client.get_input_entity(entity)
+        if isinstance(input_entity, (types.InputPeerChannel, types.InputChannel)):
+            inp_chan = types.InputChannel(input_entity.channel_id, input_entity.access_hash)
+            res = await client(
+                functions.channels.GetMessagesRequest(
+                    channel=inp_chan, id=[types.InputMessageID(message_id)]
+                )
+            )
+            for item in getattr(res, "messages", None) or []:
+                if getattr(item, "id", None) == message_id and type(item).__name__ != "MessageEmpty":
+                    return item
     except Exception:
         pass
-    try:
-        res = await client(functions.messages.GetChatsRequest(id=[cid]))
-        if getattr(res, "chats", None):
-            return res.chats[0]
-    except Exception:
-        pass
-    try:
-        flt = await client(functions.messages.GetDialogFiltersRequest())
-        for f in getattr(flt, "filters", None) or []:
-            for peer in list(getattr(f, "pinned_peers", None) or []) + list(getattr(f, "include_peers", None) or []):
-                if getattr(peer, "channel_id", None) == cid and getattr(peer, "access_hash", None) is not None:
-                    res = await client(functions.channels.GetChannelsRequest(id=[types.InputChannel(cid, peer.access_hash)]))
-                    if getattr(res, "chats", None):
-                        return res.chats[0]
-    except Exception:
-        pass
-    for folder in (None, 0, 1):
-        try:
-            kw = {} if folder is None else {"folder": folder}
-            async for dlg in client.iter_dialogs(**kw):
-                ent = getattr(dlg, "entity", None)
-                if getattr(ent, "id", None) == cid:
-                    return ent
-        except Exception:
-            pass
     return None
 
 
@@ -510,44 +634,118 @@ async def _recover_saved_forward(client: TelegramClient, link: dict):
     return None
 
 
-async def _resolve_message(client: TelegramClient, link: dict):
+async def resolve_comment(client: TelegramClient, link: dict, entity, base_message):
+    if not link.get("comment_id"):
+        return entity, base_message
+    target = entity or link["entity"]
+    cid = link["comment_id"]
+    try:
+        message = await client.get_messages(target, ids=cid)
+        if message is not None:
+            return target, message
+    except Exception:
+        pass
+    try:
+        replies = await client.get_messages(target, reply_to=link["message_id"], limit=200)
+        for message in replies or []:
+            if getattr(message, "id", None) == cid:
+                return target, message
+    except Exception:
+        pass
+    try:
+        result = await client(
+            functions.messages.GetDiscussionMessageRequest(peer=target, msg_id=link["message_id"])
+        )
+        for message in getattr(result, "messages", None) or []:
+            if getattr(message, "id", None) == cid:
+                return (getattr(message, "peer_id", None) or target), message
+        discussion_peer = None
+        for msg in getattr(result, "messages", None) or []:
+            if getattr(msg, "peer_id", None) is not None:
+                discussion_peer = msg.peer_id
+                break
+        if discussion_peer is None:
+            chats = getattr(result, "chats", None) or []
+            if chats:
+                discussion_peer = chats[0]
+        if discussion_peer is not None:
+            comment_msg = await client.get_messages(discussion_peer, ids=cid)
+            if comment_msg is not None:
+                return discussion_peer, comment_msg
+    except Exception:
+        pass
+    return target, base_message
+
+
+async def _resolve_message(client: TelegramClient, link: dict, text_mode: bool = False):
     ent = link["entity"]
     msg = None
+    last_error = None
+
     try:
-        msg = await client.get_messages(ent, ids=link["message_id"])
-    except Exception:
-        if link["kind"] == "private":
-            resolved = await _resolve_private_chat(client, link)
-            if resolved is not None:
-                ent = resolved
-                msg = await client.get_messages(ent, ids=link["message_id"])
-            else:
-                fwd = await _recover_saved_forward(client, link)
-                if fwd is not None:
-                    return ent, fwd
-                raise TMediaError(
-                    "Private channel {0} could not be reached. Ensure this Telegram account is a member or forward the post to Saved Messages.".format(link["channel_id"])
-                )
-        else:
-            raise
-    if msg is None:
-        raise TMediaError("Post #{0} not found or deleted.".format(link["message_id"]))
-    if link.get("comment_id"):
+        msg = await _fetch_from_entity(client, ent, link["message_id"])
+    except Exception as exc:
+        last_error = exc
+
+    if msg is None and link["kind"] == "private":
         try:
-            disc = await client(functions.messages.GetDiscussionMessageRequest(peer=ent, msg_id=link["message_id"]))
-            msgs = getattr(disc, "messages", None) or []
-            if msgs:
-                peer = getattr(msgs[0], "peer_id", None) or ent
-                c_msg = await client.get_messages(peer, ids=link["comment_id"])
-                if c_msg is not None:
-                    msg = c_msg
-                    ent = peer
-        except Exception:
-            pass
+            msg = await _fetch_from_entity(client, types.PeerChannel(link["channel_id"]), link["message_id"])
+            if msg is not None:
+                ent = types.PeerChannel(link["channel_id"])
+        except Exception as exc:
+            if not isinstance(exc, ValueError) or last_error is None:
+                last_error = exc
+
+    if msg is None and link["kind"] == "private":
+        try:
+            resolved = await resolve_private_chat(client, link["channel_id"])
+            ent = resolved
+            msg = await _fetch_from_entity(client, ent, link["message_id"])
+        except Exception as exc:
+            if isinstance(exc, TMediaError) or not isinstance(exc, ValueError) or isinstance(last_error, ValueError) or last_error is None:
+                last_error = exc
+
+    if msg is None and link["kind"] == "private":
+        fwd = await _recover_saved_forward(client, link)
+        if fwd is not None:
+            return ent, fwd
+
+    if msg is None and link["kind"] == "public":
+        try:
+            ent = await client.get_entity(link["entity"])
+            msg = await _fetch_from_entity(client, ent, link["message_id"])
+        except Exception as exc:
+            if isinstance(exc, TMediaError) or not isinstance(exc, ValueError) or isinstance(last_error, ValueError) or last_error is None:
+                last_error = exc
+
+    if msg is None:
+        if last_error is not None:
+            raise last_error
+        raise TMediaError("Post #{0} not found or deleted.".format(link["message_id"]))
+
+    ent, msg = await resolve_comment(client, link, ent, msg)
+
+    if text_mode:
+        raw, _ = extract_post_text(msg)
+        if not raw.strip() and getattr(msg, "grouped_id", None):
+            gid = msg.grouped_id
+            probe_ids = list(range(max(1, link["message_id"] - 5), link["message_id"] + 6))
+            try:
+                sibs = await client.get_messages(getattr(msg, "peer_id", None) or ent, ids=probe_ids)
+                for s in sibs or []:
+                    if s is not None and getattr(s, "grouped_id", None) == gid:
+                        s_raw, _ = extract_post_text(s)
+                        if s_raw.strip():
+                            return ent, s
+            except Exception:
+                pass
+        return ent, msg
+
     if getattr(msg, "file", None) is None and getattr(msg, "grouped_id", None):
         gid = msg.grouped_id
+        probe_ids = list(range(max(1, link["message_id"] - 5), link["message_id"] + 6))
         try:
-            sibs = await client.get_messages(getattr(msg, "peer_id", None) or ent, ids=list(range(max(1, link["message_id"] - 5), link["message_id"] + 6)))
+            sibs = await client.get_messages(getattr(msg, "peer_id", None) or ent, ids=probe_ids)
             for s in sibs or []:
                 if s is not None and getattr(s, "grouped_id", None) == gid and getattr(s, "file", None) is not None:
                     return ent, s
@@ -556,153 +754,439 @@ async def _resolve_message(client: TelegramClient, link: dict):
     return ent, msg
 
 
-def _inspect_media(message, link: dict) -> Optional[dict]:
+async def _collect_album_messages(client: TelegramClient, ent, msg, link: dict):
+    gid = getattr(msg, "grouped_id", None)
+    if not gid or link.get("single"):
+        return [msg]
+    base_id = getattr(msg, "id", None) or link["message_id"]
+    probe_ids = list(range(max(1, base_id - 9), base_id + 10))
+    target_ent = getattr(msg, "peer_id", None) or ent
+    try:
+        sibs = await client.get_messages(target_ent, ids=probe_ids)
+        items = [s for s in (sibs or []) if s is not None and getattr(s, "grouped_id", None) == gid and _inspect_media(s, link) is not None]
+        if items:
+            items.sort(key=lambda m: getattr(m, "id", 0))
+            return items
+    except Exception:
+        pass
+    return [msg]
+
+
+def _describe_non_downloadable(message, msg_id: int) -> str:
     media = getattr(message, "media", None)
-    file_obj = getattr(message, "file", None)
-    doc = getattr(message, "document", None)
-    web = getattr(message, "web_preview", None)
-    if web is not None:
-        doc = doc or getattr(web, "document", None)
-    if file_obj is not None:
-        name = getattr(file_obj, "name", None)
-        if not name:
-            ext = getattr(file_obj, "ext", None) or ".bin"
-            stamp = (getattr(message, "date", None) or datetime.now()).strftime("%Y-%m-%d_%H-%M-%S")
-            name = "telegram_{0}_{1}{2}".format(stamp, getattr(message, "id", link["message_id"]), ext)
-        return {
-            "name": safe_filename(name),
-            "size": getattr(file_obj, "size", None) or (getattr(doc, "size", None) if doc else None),
-            "mime": getattr(file_obj, "mime_type", None) or "application/octet-stream",
-        }
-    if doc is not None:
-        fname = None
-        for attr in getattr(doc, "attributes", None) or []:
-            if hasattr(attr, "file_name") and attr.file_name:
-                fname = attr.file_name
+    kind = type(media).__name__ if media is not None else ""
+    if kind == "MessageMediaPaidMedia":
+        return "Message #{0} is paid star media; download it directly in Telegram.".format(msg_id)
+    if kind == "MessageMediaStory":
+        return "Message #{0} embeds a story reference, which Telegram stores outside channel messages.".format(msg_id)
+    if kind == "MessageMediaPoll":
+        return "Message #{0} is a poll (no downloadable file).".format(msg_id)
+    if kind == "MessageMediaWebPage":
+        return "Message #{0} contains only an external webpage preview (no Telegram media file).".format(msg_id)
+    return "Message #{0} contains no downloadable media.".format(msg_id)
+
+
+def _extract_unwrapped_media(message):
+    media = getattr(message, "media", None)
+    game = getattr(media, "game", None)
+    if game is not None:
+        return getattr(game, "document", None) or getattr(game, "photo", None)
+    if type(media).__name__ == "MessageMediaPaidMedia":
+        for ext_item in getattr(media, "extended_media", ()) or ():
+            inner = getattr(ext_item, "media", None)
+            if inner is not None:
+                return getattr(inner, "document", None) or getattr(inner, "photo", None) or inner
+    return None
+
+
+def _inspect_media(message, link: dict) -> Optional[dict]:
+    media_file = getattr(message, "file", None)
+    extra_media = _extract_unwrapped_media(message) if media_file is None else None
+    if media_file is None and extra_media is None:
+        return None
+
+    source_obj = media_file if media_file is not None else extra_media
+    mime = getattr(source_obj, "mime_type", None) or "application/octet-stream"
+    size = getattr(source_obj, "size", None)
+    date = getattr(message, "date", None)
+    try:
+        file_ext = getattr(media_file, "ext", None) if media_file is not None else None
+    except Exception:
+        file_ext = None
+
+    web_doc = getattr(getattr(message, "web_preview", None), "document", None)
+    document = (
+        getattr(getattr(message, "media", None), "document", None)
+        or getattr(message, "document", None)
+        or web_doc
+        or (extra_media if isinstance(extra_media, types.Document) else None)
+    )
+    is_document = isinstance(document, types.Document)
+
+    original = getattr(media_file, "name", None) if media_file is not None else None
+    if not original and is_document:
+        for attr in getattr(document, "attributes", ()) or ():
+            fname = getattr(attr, "file_name", None)
+            if fname:
+                original = fname
                 break
-        if not fname:
-            fname = "document_{0}{1}".format(link["message_id"], mimetypes.guess_extension(getattr(doc, "mime_type", "") or "") or ".bin")
-        return {"name": safe_filename(fname), "size": getattr(doc, "size", None), "mime": getattr(doc, "mime_type", "") or "application/octet-stream"}
-    if isinstance(media, types.MessageMediaGame) and getattr(media, "game", None):
-        g = media.game
-        gdoc = getattr(g, "document", None)
-        if gdoc is not None:
-            return {"name": safe_filename((getattr(g, "short_name", None) or "game") + ".mp4"), "size": getattr(gdoc, "size", None), "mime": "video/mp4"}
-    return None
+
+    if original:
+        name = str(original)
+        if not os.path.splitext(name)[1] and file_ext:
+            name += file_ext
+    else:
+        is_photo = isinstance(getattr(message, "media", None), types.MessageMediaPhoto) or isinstance(
+            extra_media, (types.Photo, types.MessageMediaPhoto)
+        )
+        if not is_photo and getattr(getattr(message, "web_preview", None), "photo", None) and not is_document:
+            is_photo = True
+        if is_photo and mime == "application/octet-stream":
+            mime = "image/jpeg"
+        ext = ".jpg" if is_photo else (file_ext or mimetypes.guess_extension(mime) or "")
+        stamp = (date or datetime.now()).strftime("%Y-%m-%d_%H-%M-%S")
+        name = "{0}_{1}_{2}{3}".format("photo" if is_photo else "media", stamp, getattr(message, "id", link["message_id"]), ext)
+
+    return {
+        "name": safe_filename(name),
+        "size": size,
+        "mime": mime,
+        "date": date,
+        "document": document if is_document else None,
+        "target": extra_media,
+        "message_id": getattr(message, "id", link["message_id"]),
+    }
+
+
+async def _parallel_download(client: TelegramClient, document, tmp: Path, size: int, workers: int, emit_cb, cancel_cb) -> bool:
+    if size <= 0 or not isinstance(document, types.Document):
+        return False
+
+    location = types.InputDocumentFileLocation(
+        id=document.id,
+        access_hash=document.access_hash,
+        file_reference=document.file_reference,
+        thumb_size="",
+    )
+    chunk = CHUNK_SIZE
+    n_workers = max(1, min(max(1, workers), math.ceil(size / chunk)))
+    stride = n_workers * chunk
+    completed = 0
+    fd = -1
+    t0 = time.monotonic()
+
+    async def worker(index: int) -> None:
+        nonlocal completed
+        offset = index * chunk
+        parts = math.ceil((size - offset) / stride)
+        stream = client.iter_download(
+            location,
+            offset=offset,
+            stride=stride,
+            request_size=chunk,
+            chunk_size=chunk,
+            file_size=size,
+            limit=parts,
+            dc_id=getattr(document, "dc_id", None),
+        )
+        position = offset
+        try:
+            async for piece in stream:
+                if cancel_cb():
+                    raise TMediaError("Download cancelled.")
+                data = bytes(piece)
+                if position + len(data) > size:
+                    data = data[: size - position]
+                if not data:
+                    break
+                os.pwrite(fd, data, position)
+                position += stride
+                completed += len(data)
+                dt = max(0.05, time.monotonic() - t0)
+                emit_cb("Downloading ({0}x)".format(n_workers), completed, size, completed / dt)
+        finally:
+            await stream.close()
+
+    try:
+        fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        os.ftruncate(fd, size)
+        tasks = [asyncio.create_task(worker(i)) for i in range(n_workers)]
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        for pending_task in pending:
+            pending_task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for finished in done:
+            error = finished.exception()
+            if error is not None:
+                raise error
+        os.fsync(fd)
+    except Exception:
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    return completed == size and tmp.exists() and tmp.stat().st_size == size
+
+
+def _apply_metadata(path: Path, date: Optional[datetime]) -> None:
+    try:
+        if date is not None:
+            stamp = date.timestamp()
+            os.utime(path, (stamp, stamp))
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
-# Text Formatting & Context-Aware Naming (.md)
+# Text Formatting & Context-Aware Naming (.md) -- exact v1.4.1 engine
 # ---------------------------------------------------------------------------
 
 
-def _entity_wrappers(entity):
-    cls = type(entity).__name__
-    if cls == "MessageEntityBold":
-        return "**", "**", "inline"
-    if cls == "MessageEntityItalic":
-        return "*", "*", "inline"
-    if cls == "MessageEntityUnderline":
-        return "__", "__", "inline"
-    if cls == "MessageEntityStrike":
-        return "~~", "~~", "inline"
-    if cls == "MessageEntitySpoiler":
-        return "||", "||", "inline"
-    if cls == "MessageEntityCode":
-        return "`", "`", "code"
-    if cls == "MessageEntityPre":
-        lang = (getattr(entity, "language", None) or "").strip()
-        return ("```{0}\n".format(lang) if lang else "```\n"), "\n```", "pre"
-    if cls in {"MessageEntityBlockquote", "MessageEntityBlockQuote"}:
-        return "", "", "quote"
-    if cls == "MessageEntityTextUrl":
-        return "[", "]({0})".format(getattr(entity, "url", "") or ""), "link"
-    return None
-
-
-def format_telegram_text(text: str, entities=None) -> str:
-    if not text:
+def format_telegram_text(raw: str, entities=None) -> str:
+    if not raw:
         return ""
     if not entities:
-        return text
-    surrogate = helpers.add_surrogate(text)
-    total_u16 = len(surrogate)
-    spans = []
-    quotes = []
-    for idx, ent in enumerate(entities):
-        wrapped = _entity_wrappers(ent)
-        if wrapped is None:
-            continue
-        start = max(0, min(getattr(ent, "offset", 0), total_u16))
-        end = max(start, min(start + max(0, getattr(ent, "length", 0)), total_u16))
-        while start < end and surrogate[start] in (" ", "\t", "\n", "\r"):
-            start += 1
-        while end > start and surrogate[end - 1] in (" ", "\t", "\n", "\r"):
-            end -= 1
-        if start >= end:
-            continue
-        op, cl, kind = wrapped
-        if kind == "quote":
-            quotes.append((start, end))
-        else:
-            spans.append((start, end, idx, op, cl))
+        return raw
 
-    events = {}
-    for start, end, idx, op, cl in spans:
-        events.setdefault(start, []).append((1, -(end - start), idx, op))
-        events.setdefault(end, []).append((0, -(end - start), -idx, cl))
-    for s, e in quotes:
-        events.setdefault(s, []).append((0, 0, -999999, ""))
-        events.setdefault(e, []).append((0, 0, -999999, ""))
+    u16 = helpers.add_surrogate(raw)
+    n = len(u16)
+    inserts = []
 
+    def clamp_nonspace(s: int, e: int):
+        s = max(0, min(n, s))
+        e = max(s, min(n, e))
+        while s < e and u16[s] in " \t\r\n":
+            s += 1
+        while e > s and u16[e - 1] in " \t\r\n":
+            e -= 1
+        while helpers.within_surrogate(u16, s):
+            s += 1
+        while helpers.within_surrogate(u16, e):
+            e -= 1
+        return s, e
+
+    inline_map = {
+        types.MessageEntityBold: "**",
+        types.MessageEntityItalic: "*",
+        types.MessageEntityStrike: "~~",
+        types.MessageEntitySpoiler: "||",
+    }
+
+    for ent in entities:
+        s = getattr(ent, "offset", 0)
+        ln = getattr(ent, "length", 0)
+        if ln <= 0:
+            continue
+        e = s + ln
+
+        if type(ent) in inline_map:
+            delim = inline_map[type(ent)]
+            ns, ne = clamp_nonspace(s, e)
+            if ne <= ns:
+                continue
+            seg_start = ns
+            pos = ns
+            while pos <= ne:
+                if pos == ne or u16[pos] == "\n":
+                    ls, le = clamp_nonspace(seg_start, pos)
+                    if le > ls:
+                        inserts.append((ls, 2, -le, delim))
+                        inserts.append((le, 0, -ls, delim))
+                    seg_start = pos + 1
+                pos += 1
+
+        elif isinstance(ent, types.MessageEntityCode):
+            ns, ne = clamp_nonspace(s, e)
+            if ne <= ns:
+                continue
+            snippet = u16[ns:ne]
+            if "\n" in snippet:
+                inserts.append((ns, 2, -ne, "```\n"))
+                inserts.append((ne, 0, -ns, "\n```"))
+            else:
+                fence = "``" if "`" in snippet else "`"
+                inserts.append((ns, 2, -ne, fence))
+                inserts.append((ne, 0, -ns, fence))
+
+        elif isinstance(ent, types.MessageEntityPre):
+            ns = max(0, min(n, s))
+            ne = max(ns, min(n, e))
+            while ne > ns and u16[ne - 1] == "\n":
+                ne -= 1
+            while helpers.within_surrogate(u16, ns):
+                ns += 1
+            while helpers.within_surrogate(u16, ne):
+                ne -= 1
+            if ne <= ns:
+                continue
+            lang = (getattr(ent, "language", None) or "").strip()
+            prefix = ("\n" if ns > 0 and u16[ns - 1] != "\n" else "") + "```{0}\n".format(lang)
+            suffix = "\n```" + ("\n" if ne < n and u16[ne] != "\n" else "")
+            inserts.append((ns, 2, -ne, prefix))
+            inserts.append((ne, 0, -ns, suffix))
+
+        elif isinstance(ent, (types.MessageEntityTextUrl, types.MessageEntityMentionName)):
+            ns, ne = clamp_nonspace(s, e)
+            if ne <= ns:
+                continue
+            url = (
+                getattr(ent, "url", None)
+                if isinstance(ent, types.MessageEntityTextUrl)
+                else "tg://user?id={0}".format(getattr(ent, "user_id", 0))
+            )
+            if url:
+                inserts.append((ns, 2, -ne, "["))
+                inserts.append((ne, 0, -ns, "]({0})".format(url)))
+
+        elif isinstance(ent, types.MessageEntityBlockquote):
+            ns = max(0, min(n, s))
+            ne = max(ns, min(n, e))
+            while helpers.within_surrogate(u16, ns):
+                ns += 1
+            while helpers.within_surrogate(u16, ne):
+                ne -= 1
+            if ne <= ns:
+                continue
+            prefix = "\n> " if ns > 0 and u16[ns - 1] != "\n" else "> "
+            inserts.append((ns, 1, -ne, prefix))
+            for pos in range(ns, ne - 1):
+                if u16[pos] == "\n":
+                    inserts.append((pos + 1, 1, -ne, "> "))
+
+    if not inserts:
+        return raw
+
+    inserts.sort(key=lambda item: (item[0], item[1], item[2]))
+    out = u16
+    for at, _kind, _prio, marker in reversed(inserts):
+        out = out[:at] + marker + out[at:]
+    return helpers.del_surrogate(out)
+
+
+def _strip_noise_symbols(text: str) -> str:
     out = []
-    pos = 0
-    for b in sorted(events.keys()):
-        if b > pos:
-            out.append(helpers.del_surrogate(surrogate[pos:b]))
-        pos = b
-        for _prio, _ls, _idx, tok in sorted(events[b]):
-            if tok:
-                out.append(tok)
-    if pos < total_u16:
-        out.append(helpers.del_surrogate(surrogate[pos:]))
-    result = "".join(out)
-    if quotes:
-        qlines = []
-        for ln in result.splitlines():
-            qlines.append("> " + ln if ln.strip() else ">")
-        # apply quote marker cleanly via line detection when blockquotes exist
-        # (for single/multi-line posts keep exact structure)
-        sur_out_lines = []
-        pos_u16 = 0
-        for ln in text.splitlines(keepends=True):
-            l_len = len(helpers.add_surrogate(ln))
-            in_q = any(s <= pos_u16 < e for s, e in quotes)
-            sur_out_lines.append((in_q, ln))
-            pos_u16 += l_len
-        if any(flag for flag, _ in sur_out_lines):
-            res_lines = result.splitlines()
-            rebuilt = []
-            for idx_l, rln in enumerate(res_lines):
-                flag = sur_out_lines[idx_l][0] if idx_l < len(sur_out_lines) else False
-                rebuilt.append(("> " + rln) if (flag and not rln.startswith(">")) else rln)
-            result = "\n".join(rebuilt)
-    return result
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "M", "N") or ch in " -_.,()&+":
+            out.append(ch)
+        elif ch in ":/\\":
+            out.append(" - ")
+        else:
+            out.append(" ")
+    cleaned = re.sub(r"\s+", " ", "".join(out)).strip(" .-_")
+    return re.sub(r"(\s*-\s*){2,}", " - ", cleaned).strip(" -")
 
 
-def suggest_text_filename(raw_text: str, entities=None, message_id: int = 0, text_format: str = "md") -> str:
-    ext = ".md" if text_format == "md" else ".txt"
-    for ln in (raw_text or "").splitlines():
-        clean = re.sub(r"^[\s#>*\-_=~━─•📌🔥✅⚡💡🚀📌📎✨👉▶]+", "", ln).strip()
-        if not clean or re.fullmatch(r"[@#]\S+(?:\s*[|,]\s*[@#]\S+)*", clean):
+def _trim_phrase(text: str, max_len: int = 68) -> str:
+    text = re.sub(r"\s+", " ", text).strip(" .,-:;!?")
+    if len(text) <= max_len:
+        return text
+    cut = text[:max_len]
+    if " " in cut:
+        part = cut.rsplit(" ", 1)[0].strip(" .,-:;!?")
+        if len(part) >= 12:
+            return part
+    return cut.strip(" .,-:;!?")
+
+
+def _detect_code_context(raw: str, entities=None) -> str:
+    lang = ""
+    for ent in entities or ():
+        if isinstance(ent, types.MessageEntityPre) and getattr(ent, "language", None):
+            lang = re.sub(r"[^A-Za-z0-9_+-]+", "", ent.language.strip())
+            break
+    if not lang:
+        first_line = raw.lstrip().splitlines()[0].lower() if raw.strip() else ""
+        if raw.lstrip().startswith("#!/") and "bash" in first_line:
+            lang = "bash"
+        elif re.search(r"^\s*(?:def |class |import |from .+ import )", raw, re.M):
+            lang = "python"
+        elif re.search(r"^\s*(?:SELECT|INSERT|UPDATE|CREATE TABLE)\b", raw, re.I | re.M):
+            lang = "sql"
+        elif re.search(r"^\s*(?:function |const |let |export )", raw, re.M):
+            lang = "js"
+    sym = ""
+    m_sym = re.search(r"^\s*(?:async\s+)?(?:def|class|function)\s+([A-Za-z_][A-Za-z0-9_]*)", raw, re.M)
+    if m_sym:
+        sym = m_sym.group(1)
+    if lang and sym:
+        return "{0} {1} snippet".format(lang, sym)
+    if lang:
+        return "{0} code snippet".format(lang)
+    return ""
+
+
+def suggest_text_filename(
+    raw: str,
+    entities=None,
+    message_id: int = 1,
+    date: Optional[datetime] = None,
+    ext: str = ".md",
+) -> str:
+    ext = ext if ext.startswith(".") else "." + ext
+    lines = [ln.strip() for ln in (raw or "").splitlines()]
+    candidates = []
+
+    for ln in lines[:20]:
+        if not ln:
             continue
-        clean = re.sub(r"https?://\S+", "", clean).strip()
-        if len(clean) >= 4:
-            words = clean.split()
-            short = " ".join(words[:8])[:64].strip(" .,-:")
-            if short:
-                return safe_filename(short + ext)
-    return safe_filename("telegram_post_{0}{1}".format(message_id or datetime.now().strftime("%Y%m%d_%H%M%S"), ext))
+        stripped = re.sub(r"^[#>*•\-–—\d.)\s]+", "", ln).strip()
+        if not stripped:
+            continue
+        if re.fullmatch(r"(?:https?://\S+|@\w+|#\w+|\s|[|•·/\\\-_=*━─═])+?", ln):
+            continue
+        if ln.lower().startswith(("join:", "source:", "channel:", "via @", "credit:", "forwarded from")):
+            continue
+        without_tags = re.sub(r"(?:^|\s)[@#][A-Za-z0-9_]+", " ", stripped).strip()
+        clean = _strip_noise_symbols(without_tags or stripped)
+        if not clean or not any(unicodedata.category(c)[0] in ("L", "N") for c in clean):
+            continue
+        candidates.append(clean)
+
+    chosen = ""
+    if candidates:
+        first = candidates[0]
+        if (first.lower() in _GENERIC_OPENERS or (len(first.split()) <= 2 and len(first) < 15)) and len(candidates) > 1:
+            second = candidates[1]
+            chosen = second if first.lower() in _GENERIC_OPENERS else "{0} - {1}".format(first, second)
+        else:
+            chosen = first
+
+    code_ctx = _detect_code_context(raw, entities)
+    if code_ctx and (
+        not chosen
+        or re.match(r"^(?:import |from |def |class |function |const |let |#!/|sudo )", chosen)
+    ):
+        chosen = code_ctx
+
+    if not chosen:
+        url_m = re.search(r"https?://([^\s/]+)(/[^\s?#]*)?", raw or "")
+        if url_m:
+            chosen = _strip_noise_symbols(url_m.group(1) + " " + (url_m.group(2) or ""))
+
+    if chosen:
+        title = _trim_phrase(chosen, 68)
+        if title:
+            return safe_filename(title + ext)
+
+    stamp = (date or datetime.now()).strftime("%Y-%m-%d_%H-%M-%S")
+    return safe_filename("text_{0}_{1}{2}".format(stamp, message_id, ext))
+
+
+def extract_post_text(message):
+    raw = getattr(message, "message", None)
+    if raw is None:
+        raw = getattr(message, "raw_text", None) or ""
+    entities = getattr(message, "entities", None) or ()
+    if not raw.strip():
+        web = getattr(message, "web_preview", None)
+        if web is not None:
+            parts = [p.strip() for p in (getattr(web, "title", None), getattr(web, "description", None), getattr(web, "url", None)) if p and str(p).strip()]
+            if parts:
+                return "\n\n".join(parts), ()
+    return raw, entities
 
 
 # ---------------------------------------------------------------------------
@@ -948,7 +1432,6 @@ def summarize_ytdlp_formats(info: dict, probe: Optional[dict] = None):
     for fmt in formats:
         vc = fmt.get("vcodec") or "unknown"
         ac = fmt.get("acodec") or "unknown"
-        fs = fmt.get("filesize") or fmt.get("filesize_approx")
         if vc != "none":
             has_video = True
         if ac != "none":
@@ -998,9 +1481,6 @@ def summarize_ytdlp_formats(info: dict, probe: Optional[dict] = None):
 
 
 def inspect_url(raw_url: str, mode_hint: str = "auto") -> str:
-    """
-    Inspect a Telegram or Web URL and return JSON describing available actions.
-    """
     try:
         raw = (raw_url or "").strip()
         if not raw:
@@ -1010,7 +1490,7 @@ def inspect_url(raw_url: str, mode_hint: str = "auto") -> str:
             link = parse_link(raw)
             creds = _load_creds_dict()
             if not creds or not _is_valid_session():
-                return json.dumps({"ok": False, "error": "Connect your Telegram account in the Telegram tab first (one-time setup or profile import)."})
+                return json.dumps({"ok": False, "error": "Connect your Telegram account in the Telegram tab first (one-time setup or .tar.gz profile import)."})
 
             async def _inspect_tg():
                 client = TelegramClient(str(SESSION_FILE), creds["api_id"], creds["api_hash"])
@@ -1018,22 +1498,77 @@ def inspect_url(raw_url: str, mode_hint: str = "auto") -> str:
                 try:
                     if not await client.is_user_authorized():
                         raise TMediaError("Telegram session expired. Reconnect in the Telegram tab.")
-                    _ent, msg = await _resolve_message(client, link)
+                    ent, msg = await _resolve_message(client, link, text_mode=(mode_hint == "telegram_text"))
+                    raw_text, ents = extract_post_text(msg)
+                    # Check album text sibling if post has media + caption on sibling
+                    if not raw_text.strip() and getattr(msg, "grouped_id", None):
+                        _, tmsg = await _resolve_message(client, link, text_mode=True)
+                        raw_text, ents = extract_post_text(tmsg)
+
                     media_info = _inspect_media(msg, link)
-                    raw_text = getattr(msg, "message", None) or getattr(msg, "raw_text", None) or ""
-                    if mode_hint == "telegram_text" or (media_info is None and raw_text.strip()):
+                    if mode_hint == "telegram_text":
                         if not raw_text.strip():
-                            raise TMediaError("This Telegram post contains neither media nor text.")
+                            raise TMediaError("This Telegram post has no text content to save.")
+                        fname = suggest_text_filename(raw_text, ents, getattr(msg, "id", link["message_id"]), getattr(msg, "date", None), ".md")
                         return {
                             "ok": True,
                             "kind": "telegram_text",
                             "url": raw,
-                            "title": suggest_text_filename(raw_text, getattr(msg, "entities", None), link["message_id"], "md"),
-                            "preview": raw_text[:280],
+                            "title": fname,
+                            "filename": fname,
+                            "preview": format_telegram_text(raw_text, ents)[:320],
                             "size_bytes": len(raw_text.encode("utf-8")),
                         }
+
                     if media_info is None:
-                        raise TMediaError("No downloadable file or text found on this Telegram post.")
+                        if raw_text.strip():
+                            fname = suggest_text_filename(raw_text, ents, getattr(msg, "id", link["message_id"]), getattr(msg, "date", None), ".md")
+                            return {
+                                "ok": True,
+                                "kind": "telegram_text",
+                                "url": raw,
+                                "title": fname,
+                                "filename": fname,
+                                "preview": format_telegram_text(raw_text, ents)[:320],
+                                "size_bytes": len(raw_text.encode("utf-8")),
+                            }
+                        raise TMediaError(_describe_non_downloadable(msg, link["message_id"]))
+
+                    album_msgs = await _collect_album_messages(client, ent, msg, link)
+                    album_items = []
+                    for am in album_msgs:
+                        ai = _inspect_media(am, link)
+                        if ai is not None:
+                            album_items.append({
+                                "message_id": ai["message_id"],
+                                "filename": ai["name"],
+                                "size_bytes": ai["size"],
+                                "mime_type": ai["mime"],
+                            })
+
+                    has_meaningful_text = len(raw_text.strip()) >= 12
+                    is_multi_album = len(album_items) > 1
+
+                    # In Auto mode, surface the full interactive Telegram Post Inspector whenever
+                    # the post has BOTH media & text caption OR contains an album (>1 files)!
+                    if mode_hint == "auto" and (has_meaningful_text or is_multi_album):
+                        text_name = suggest_text_filename(raw_text, ents, getattr(msg, "id", link["message_id"]), getattr(msg, "date", None), ".md") if raw_text.strip() else ""
+                        stamp = media_info["date"].strftime("%Y-%m-%d %H:%M UTC") if media_info.get("date") else ""
+                        return {
+                            "ok": True,
+                            "kind": "telegram_post",
+                            "url": raw,
+                            "title": media_info["name"],
+                            "filename": media_info["name"],
+                            "size_bytes": media_info["size"],
+                            "mime_type": media_info["mime"],
+                            "site": stamp,
+                            "preview": format_telegram_text(raw_text, ents)[:380] if raw_text.strip() else "",
+                            "text_filename": text_name,
+                            "has_text": bool(raw_text.strip()),
+                            "album_items": album_items,
+                        }
+
                     return {
                         "ok": True,
                         "kind": "telegram_media",
@@ -1042,6 +1577,7 @@ def inspect_url(raw_url: str, mode_hint: str = "auto") -> str:
                         "filename": media_info["name"],
                         "size_bytes": media_info["size"],
                         "mime_type": media_info["mime"],
+                        "album_items": album_items,
                     }
                 finally:
                     await client.disconnect()
@@ -1133,10 +1669,12 @@ def execute_download(
     text_format: str = "md",
     progress_cb=None,
     cancel_flag=None,
+    workers: int = 4,
+    album_msg_id: int = 0,
 ) -> str:
     """
     Download into STAGING_DIR and return JSON describing the produced file(s) and
-    optional FFmpegKit action (`none`, `mux_mp4`, `to_mp3`, `scale_mp4`) for Kotlin.
+    optional FFmpegKit action (`none`, `mux_mp4`, `to_mp3`, `scale_mp4`).
     """
     ensure_dirs()
     job_dir = STAGING_DIR / uuid.uuid4().hex
@@ -1158,6 +1696,10 @@ def execute_download(
     try:
         if kind in {"telegram_media", "telegram_text"}:
             link = parse_link(raw_url)
+            if album_msg_id and album_msg_id > 0:
+                link = dict(link)
+                link["message_id"] = int(album_msg_id)
+                link["comment_id"] = None
             creds = _load_creds_dict()
             if not creds or not _is_valid_session():
                 return json.dumps({"ok": False, "error": "Telegram account not connected."})
@@ -1166,34 +1708,58 @@ def execute_download(
                 client = TelegramClient(str(SESSION_FILE), creds["api_id"], creds["api_hash"])
                 await client.connect()
                 try:
-                    _ent, msg = await _resolve_message(client, link)
+                    ent, msg = await _resolve_message(client, link, text_mode=(kind == "telegram_text"))
                     if kind == "telegram_text":
-                        raw_txt = getattr(msg, "message", None) or getattr(msg, "raw_text", None) or ""
-                        ents = getattr(msg, "entities", None)
+                        raw_txt, ents = extract_post_text(msg)
                         if not raw_txt.strip():
                             raise TMediaError("No text found in this Telegram post.")
-                        fname = suggest_text_filename(raw_txt, ents, link["message_id"], text_format)
-                        body = raw_txt if text_format == "plain" else format_telegram_text(raw_txt, ents)
+                        if text_format == "plain":
+                            body = raw_txt
+                            ext = ".txt"
+                        else:
+                            body = format_telegram_text(raw_txt, ents)
+                            ext = ".txt" if text_format == "txt" else ".md"
+                        if not body.endswith("\n"):
+                            body += "\n"
+                        fname = suggest_text_filename(raw_txt, ents, getattr(msg, "id", link["message_id"]), getattr(msg, "date", None), ext=ext)
                         out_p = job_dir / fname
-                        out_p.write_text(body.rstrip("\n") + "\n", encoding="utf-8")
-                        emit("Done", out_p.stat().st_size, out_p.stat().st_size, 0.0)
+                        out_p.write_text(body, encoding="utf-8")
+                        _apply_metadata(out_p, getattr(msg, "date", None))
+                        sz = out_p.stat().st_size
+                        emit("Done", sz, sz, 0.0)
                         return {"ok": True, "file_path": str(out_p), "filename": fname, "mime_type": "text/markdown" if fname.endswith(".md") else "text/plain", "ffmpeg_action": "none"}
 
                     info = _inspect_media(msg, link)
                     if info is None:
-                        raise TMediaError("No media file found on this Telegram post.")
+                        raise TMediaError(_describe_non_downloadable(msg, link["message_id"]))
                     out_p = job_dir / info["name"]
-                    t0 = time.monotonic()
+                    used_parallel = False
+                    if workers > 1 and info.get("document") is not None and (info.get("size") or 0) > CHUNK_SIZE:
+                        used_parallel = await _parallel_download(
+                            client,
+                            info["document"],
+                            out_p,
+                            int(info["size"]),
+                            workers,
+                            emit,
+                            cancelled,
+                        )
+                        if not used_parallel:
+                            out_p.unlink(missing_ok=True)
+                    if not used_parallel:
+                        t0 = time.monotonic()
 
-                    def cb(rec, tot):
-                        if cancelled():
-                            raise TMediaError("Download cancelled.")
-                        dt = max(0.05, time.monotonic() - t0)
-                        emit("Downloading", rec, tot, rec / dt)
+                        def cb(rec, tot):
+                            if cancelled():
+                                raise TMediaError("Download cancelled.")
+                            dt = max(0.05, time.monotonic() - t0)
+                            emit("Downloading", rec, tot, rec / dt)
 
-                    await client.download_media(msg, file=str(out_p), progress_callback=cb)
+                        target = info.get("target") if info.get("target") is not None else msg
+                        await client.download_media(target, file=str(out_p), progress_callback=cb)
                     if not out_p.exists() or out_p.stat().st_size == 0:
                         raise TMediaError("Downloaded file is empty.")
+                    _apply_metadata(out_p, info.get("date"))
                     return {"ok": True, "file_path": str(out_p), "filename": info["name"], "mime_type": info["mime"], "ffmpeg_action": "none"}
                 finally:
                     await client.disconnect()
@@ -1221,8 +1787,7 @@ def execute_download(
                             break
                         fh.write(chunk)
                         received += len(chunk)
-                        dt = max(0.05, time.monotonic() - t0)
-                        emit("Downloading", received, tot, received / dt)
+                        emit("Downloading", received, tot, received / max(0.05, time.monotonic() - t0))
             want_mp3 = (media_mode == "mp3" and not fname.lower().endswith(".mp3"))
             target_name = (os.path.splitext(fname)[0] + ".mp3") if want_mp3 else fname
             return json.dumps({
@@ -1233,7 +1798,6 @@ def execute_download(
                 "ffmpeg_action": "to_mp3" if want_mp3 else "none",
             })
 
-        # Video / YouTube / Social / Raw MP4
         if probe and _is_video_probe(probe, url) and _url_ext(probe["final_url"], probe.get("disposition_name")) in _VIDEO_EXTS and (format_id in {"", "best"} or format_id.startswith("scale:")):
             fname = _derive_http_filename(probe, forced_ext=".mp3" if media_mode == "mp3" else ".mp4")
             raw_p = job_dir / ("raw_" + fname)
@@ -1256,8 +1820,7 @@ def execute_download(
             if media_mode == "mp3":
                 return json.dumps({"ok": True, "file_path": str(raw_p), "filename": fname, "mime_type": "audio/mpeg", "ffmpeg_action": "to_mp3"})
             if format_id.startswith("scale:"):
-                h_scale = int(format_id.split(":")[1])
-                return json.dumps({"ok": True, "file_path": str(raw_p), "filename": fname, "mime_type": "video/mp4", "ffmpeg_action": "scale_mp4", "scale_height": h_scale})
+                return json.dumps({"ok": True, "file_path": str(raw_p), "filename": fname, "mime_type": "video/mp4", "ffmpeg_action": "scale_mp4", "scale_height": int(format_id.split(":")[1])})
             return json.dumps({"ok": True, "file_path": str(raw_p), "filename": fname, "mime_type": "video/mp4", "ffmpeg_action": "none"})
 
         import yt_dlp
@@ -1301,7 +1864,6 @@ def execute_download(
                 "ffmpeg_action": "to_mp3",
             })
 
-        # MP4 download: check if progressive format exists at chosen height or download split streams for Kotlin FFmpegKit mux
         _, _, quals = summarize_ytdlp_formats(info, probe=probe)
         chosen = None
         if quality_height > 0:
@@ -1345,7 +1907,6 @@ def execute_download(
                 "ffmpeg_action": "none",
             })
 
-        # Adaptive high-res MP4: download video + audio separately, then mux losslessly in Kotlin FFmpegKit!
         h_target = chosen["height"] if chosen else 1080
         v_fmt = "{0}/bestvideo[height={1}]/bestvideo[height<={1}]/bestvideo".format(chosen["format_id"], h_target) if (chosen and chosen["format_id"]) else "bestvideo"
         with yt_dlp.YoutubeDL({
