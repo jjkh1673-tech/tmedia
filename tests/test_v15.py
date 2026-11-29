@@ -722,6 +722,10 @@ try:
             return fake_info
 
         def download(self, urls):
+            for hook in self.opts.get("progress_hooks", []):
+                hook({"status": "downloading", "downloaded_bytes": 512, "total_bytes": 1024})
+                hook({"status": "downloading", "downloaded_bytes": 768, "total_bytes_estimate": 1536})
+                hook({"status": "downloading", "downloaded_bytes": 1024, "total_bytes": None})
             home = Path(self.opts["paths"]["home"])
             is_mp3 = any(pp.get("preferredcodec") == "mp3" for pp in self.opts.get("postprocessors", []))
             out = home / ("download.mp3" if is_mp3 else "download.mp4")

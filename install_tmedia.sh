@@ -2560,6 +2560,12 @@ async def download_http_file(
     task = reporter.new_file(filename, probe.content_length)
     loop = asyncio.get_running_loop()
 
+    def _set_http_progress(completed: int, total: Optional[int]) -> None:
+        if total and total > 0:
+            reporter.progress.update(task, total=total, completed=completed)
+        else:
+            reporter.update(task, completed)
+
     def _stream_sync():
         opener = _make_http_opener()
         req = Request(
@@ -2579,7 +2585,10 @@ async def download_http_file(
                         break
                     os.write(fd, chunk)
                     received += len(chunk)
-                    loop.call_soon_threadsafe(reporter.update, task, received)
+                    try:
+                        loop.call_soon_threadsafe(_set_http_progress, received, total)
+                    except RuntimeError:
+                        pass
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -2696,16 +2705,24 @@ async def _download_ytdlp_entry(
     task = reporter.new_file(dest_name, quality.size_bytes if quality else None)
     loop = asyncio.get_running_loop()
 
+    def _set_progress(completed: int, total: Optional[int]) -> None:
+        if total and total > 0:
+            reporter.progress.update(task, total=total, completed=completed)
+        else:
+            reporter.update(task, completed)
+
     def progress_hook(d):
         if d.get("status") == "downloading":
             dl = int(d.get("downloaded_bytes") or 0)
             tot = d.get("total_bytes") or d.get("total_bytes_estimate")
-            if tot:
-                loop.call_soon_threadsafe(
-                    reporter.progress.update, task, total=int(tot), completed=dl
-                )
-            else:
-                loop.call_soon_threadsafe(reporter.update, task, dl)
+            try:
+                tot_int = int(tot) if tot and float(tot) > 0 else None
+            except (TypeError, ValueError):
+                tot_int = None
+            try:
+                loop.call_soon_threadsafe(_set_progress, dl, tot_int)
+            except RuntimeError:
+                pass
 
     ydl_opts = {
         "quiet": True,
