@@ -14,6 +14,7 @@ import com.tmedia.app.model.DoctorStats
 import com.tmedia.app.model.DownloadTask
 import com.tmedia.app.model.FetchMode
 import com.tmedia.app.model.HtmlCandidateItem
+import com.tmedia.app.model.IncompleteItem
 import com.tmedia.app.model.InspectResult
 import com.tmedia.app.model.MainTab
 import com.tmedia.app.model.TaskState
@@ -42,6 +43,7 @@ data class TmediaUiState(
     val inspectResult: InspectResult? = null,
     val inspectError: String? = null,
     val tasks: List<DownloadTask> = emptyList(),
+    val incompleteItems: List<IncompleteItem> = emptyList(),
     val telegramStatus: TelegramStatus = TelegramStatus(),
     val telegramBusy: Boolean = false,
     val telegramCodeSent: Boolean = false,
@@ -69,6 +71,61 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         refreshTelegramAndDoctor()
+        refreshIncomplete()
+    }
+
+    fun refreshIncomplete() {
+        viewModelScope.launch {
+            runCatching { PythonBridge.listIncomplete() }.onSuccess { items ->
+                _ui.update { it.copy(incompleteItems = items) }
+            }
+        }
+    }
+
+    fun resumeIncompleteItem(item: IncompleteItem) {
+        _ui.update { it.copy(activeTab = MainTab.TASKS, bannerMessage = "Resuming ${item.title}") }
+        enqueueDownload(
+            rawUrl = item.sourceUrl,
+            title = item.title,
+            kind = item.kind,
+            mediaMode = item.mediaMode,
+            qualityHeight = item.qualityHeight,
+            formatId = item.formatId,
+            albumMsgId = item.albumMsgId,
+            textFormatOverride = item.textFormat
+        )
+    }
+
+    fun resumeAllIncomplete() {
+        val current = _ui.value.incompleteItems
+        if (current.isEmpty()) return
+        _ui.update { it.copy(activeTab = MainTab.TASKS, bannerMessage = "Resuming ${current.size} incomplete item(s)…") }
+        current.forEach { item ->
+            enqueueDownload(
+                rawUrl = item.sourceUrl,
+                title = item.title,
+                kind = item.kind,
+                mediaMode = item.mediaMode,
+                qualityHeight = item.qualityHeight,
+                formatId = item.formatId,
+                albumMsgId = item.albumMsgId,
+                textFormatOverride = item.textFormat
+            )
+        }
+    }
+
+    fun deleteIncompleteItem(item: IncompleteItem) {
+        viewModelScope.launch {
+            runCatching { PythonBridge.removeIncomplete(item.id, deleteFiles = true) }
+            refreshIncomplete()
+        }
+    }
+
+    fun clearAllIncomplete() {
+        viewModelScope.launch {
+            runCatching { PythonBridge.clearAllIncomplete() }
+            refreshIncomplete()
+        }
     }
 
     fun refreshTelegramAndDoctor() {
@@ -368,7 +425,8 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
         mediaMode: String,
         qualityHeight: Int,
         formatId: String,
-        albumMsgId: Int = 0
+        albumMsgId: Int = 0,
+        textFormatOverride: String? = null
     ) {
         val taskId = UUID.randomUUID().toString()
         val cancelFlag = AtomicBoolean(false)
@@ -420,15 +478,17 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
                     mediaMode = mediaMode,
                     qualityHeight = qualityHeight,
                     formatId = formatId,
-                    textFormat = _ui.value.settings.textFormat,
+                    textFormat = textFormatOverride ?: _ui.value.settings.textFormat,
                     progressBridge = bridge,
                     cancelFlag = cancelFlag,
                     workers = _ui.value.settings.mtprotoWorkers,
-                    albumMsgId = albumMsgId
+                    albumMsgId = albumMsgId,
+                    titleHint = title
                 )
                 if (!res.ok) {
                     val finalState = if (cancelFlag.get()) TaskState.CANCELLED else TaskState.FAILED
                     updateTaskDone(taskId, finalState, error = res.error)
+                    refreshIncomplete()
                     return@launch
                 }
 
@@ -447,6 +507,7 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     if (!ffRes.ok || ffRes.outputFile == null) {
                         updateTaskDone(taskId, TaskState.FAILED, error = ffRes.error ?: "FFmpeg conversion failed.")
+                        refreshIncomplete()
                         return@launch
                     }
                     finalFile = ffRes.outputFile
@@ -458,6 +519,7 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
                     desiredName = res.filename,
                     mimeType = res.mimeType
                 )
+                runCatching { PythonBridge.removeIncomplete(res.jobId, deleteFiles = true) }
                 runCatching { finalFile.parentFile?.deleteRecursively() }
 
                 _ui.update { state ->
@@ -479,8 +541,10 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
                     saveHistory(updated)
                     state.copy(tasks = updated, bannerMessage = "Saved to ${saved.displayPath}")
                 }
+                refreshIncomplete()
             } catch (t: Throwable) {
                 updateTaskDone(taskId, TaskState.FAILED, error = t.localizedMessage ?: "Download failed.")
+                refreshIncomplete()
             } finally {
                 cancelFlags.remove(taskId)
                 val stillActive = _ui.value.tasks.any { it.state == TaskState.DOWNLOADING || it.state == TaskState.PROCESSING_FFMPEG }

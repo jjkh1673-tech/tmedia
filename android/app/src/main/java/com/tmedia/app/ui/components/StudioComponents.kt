@@ -17,9 +17,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -28,6 +37,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.tmedia.app.model.IncompleteItem
 import com.tmedia.app.theme.LocalStudioPalette
 
 @Composable
@@ -148,4 +158,162 @@ fun formatDurationSec(sec: Int): String {
     val m = (sec % 3600) / 60
     val s = sec % 60
     return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%d:%02d", m, s)
+}
+
+@Composable
+fun IncompleteDownloadsSection(
+    items: List<IncompleteItem>,
+    onResume: (IncompleteItem) -> Unit,
+    onResumeAll: () -> Unit,
+    onDelete: (IncompleteItem) -> Unit,
+    onClearAll: () -> Unit
+) {
+    if (items.isEmpty()) return
+    val p = LocalStudioPalette.current
+
+    StudioCard(elevated = true) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Incomplete Downloads",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = p.warning,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.width(8.dp))
+                StudioTag(label = "${items.size}", color = p.warning, softBg = p.surface)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (items.size > 1) {
+                    TextButton(onClick = onResumeAll) {
+                        Text("Resume All", color = p.accent, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                TextButton(onClick = onClearAll) {
+                    Text("Clear", color = p.inkMuted)
+                }
+            }
+        }
+        Text(
+            text = "Saved automatically on interruption or shutdown. Resumed items clean up on completion.",
+            style = MaterialTheme.typography.labelMedium,
+            color = p.inkMuted
+        )
+        Spacer(Modifier.height(10.dp))
+
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items.forEach { item ->
+                val tot = item.totalBytes
+                val rem = item.remainingBytes
+                val pct = if (tot != null && tot > 0L) (item.downloadedBytes.toFloat() / tot.toFloat()).coerceIn(0f, 1f) else null
+                val modeTag = when {
+                    item.kind.startsWith("telegram") -> "TELEGRAM"
+                    item.mediaMode.equals("mp3", true) -> "MP3"
+                    item.qualityHeight > 0 -> "MP4 ${item.qualityHeight}p"
+                    else -> "FILE"
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(p.surface)
+                        .border(1.dp, p.warning.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                        .padding(14.dp)
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = p.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            StudioTag(label = modeTag, color = p.warning, softBg = p.surfaceElevated)
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "Stopped: ${item.updatedAt.ifBlank { item.startedAt }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = p.inkMuted
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        if (pct != null) {
+                            LinearProgressIndicator(
+                                progress = { pct },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(4.dp)),
+                                color = p.warning,
+                                trackColor = p.border
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            val remLabel = if (rem != null) "${formatBytes(rem)} remaining" else "remaining unknown"
+                            Text(
+                                text = "${formatBytes(item.downloadedBytes)} / ${formatBytes(tot)} (${(pct * 100).toInt()}%)  •  $remLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = p.warning,
+                                fontWeight = FontWeight.Medium
+                            )
+                        } else {
+                            Text(
+                                text = "${formatBytes(item.downloadedBytes)} downloaded  •  remaining size unknown",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = p.warning,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        if (item.reason.isNotBlank()) {
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = item.reason,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = p.danger,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = { onResume(item) },
+                                modifier = Modifier.weight(1f).height(40.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentOn)
+                            ) {
+                                Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Resume", fontWeight = FontWeight.SemiBold)
+                            }
+                            OutlinedButton(
+                                onClick = { onDelete(item) },
+                                modifier = Modifier.height(40.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, p.border),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = p.inkMuted)
+                            ) {
+                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Remove", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

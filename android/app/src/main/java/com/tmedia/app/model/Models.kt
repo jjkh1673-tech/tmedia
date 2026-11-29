@@ -119,3 +119,21 @@ data class DoctorStats(
     val ytDlpVersion: String = "-",
     val sessionValid: Boolean = false
 )
+
+data class IncompleteItem(
+    val id: String,
+    val title: String,
+    val sourceUrl: String,
+    val kind: String,
+    val mediaMode: String = "mp4",
+    val qualityHeight: Int = 0,
+    val formatId: String = "",
+    val textFormat: String = "md",
+    val albumMsgId: Int = 0,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long? = null,
+    val remainingBytes: Long? = null,
+    val startedAt: String = "",
+    val updatedAt: String = "",
+    val reason: String = ""
+)

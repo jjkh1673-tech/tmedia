@@ -4,6 +4,7 @@ import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.tmedia.app.model.DoctorStats
 import com.tmedia.app.model.HtmlCandidateItem
+import com.tmedia.app.model.IncompleteItem
 import com.tmedia.app.model.InspectResult
 import com.tmedia.app.model.TelegramAlbumItem
 import com.tmedia.app.model.TelegramStatus
@@ -19,6 +20,7 @@ interface DownloadProgressBridge {
 
 data class PythonDownloadResult(
     val ok: Boolean,
+    val jobId: String = "",
     val error: String? = null,
     val filePath: String = "",
     val audioPath: String = "",
@@ -150,7 +152,8 @@ object PythonBridge {
         progressBridge: DownloadProgressBridge,
         cancelFlag: AtomicBoolean,
         workers: Int = 4,
-        albumMsgId: Int = 0
+        albumMsgId: Int = 0,
+        titleHint: String = ""
     ): PythonDownloadResult = withContext(Dispatchers.IO) {
         val raw = module().callAttr(
             "execute_download",
@@ -163,14 +166,17 @@ object PythonBridge {
             progressBridge,
             cancelFlag,
             workers,
-            albumMsgId
+            albumMsgId,
+            titleHint
         ).toString()
         val j = JSONObject(raw)
+        val jId = j.optString("job_id")
         if (!j.optBoolean("ok")) {
-            return@withContext PythonDownloadResult(ok = false, error = j.optString("error", "Download failed."))
+            return@withContext PythonDownloadResult(ok = false, jobId = jId, error = j.optString("error", "Download failed."))
         }
         PythonDownloadResult(
             ok = true,
+            jobId = jId,
             filePath = j.optString("file_path"),
             audioPath = j.optString("audio_path"),
             filename = j.optString("filename"),
@@ -178,6 +184,45 @@ object PythonBridge {
             ffmpegAction = j.optString("ffmpeg_action", "none"),
             scaleHeight = j.optInt("scale_height", 0)
         )
+    }
+
+    suspend fun listIncomplete(): List<IncompleteItem> = withContext(Dispatchers.IO) {
+        val j = JSONObject(module().callAttr("list_incomplete").toString())
+        val arr = j.optJSONArray("items") ?: return@withContext emptyList()
+        val out = mutableListOf<IncompleteItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            out.add(
+                IncompleteItem(
+                    id = o.optString("id"),
+                    title = o.optString("title"),
+                    sourceUrl = o.optString("source_url"),
+                    kind = o.optString("kind"),
+                    mediaMode = o.optString("media_mode", "mp4"),
+                    qualityHeight = o.optInt("quality_height", 0),
+                    formatId = o.optString("format_id"),
+                    textFormat = o.optString("text_format", "md"),
+                    albumMsgId = o.optInt("album_msg_id", 0),
+                    downloadedBytes = o.optLong("downloaded_bytes", 0L),
+                    totalBytes = if (o.isNull("total_bytes")) null else o.optLong("total_bytes"),
+                    remainingBytes = if (o.isNull("remaining_bytes")) null else o.optLong("remaining_bytes"),
+                    startedAt = o.optString("started_at"),
+                    updatedAt = o.optString("updated_at"),
+                    reason = o.optString("reason")
+                )
+            )
+        }
+        out
+    }
+
+    suspend fun removeIncomplete(jobId: String, deleteFiles: Boolean = true): Unit = withContext(Dispatchers.IO) {
+        if (jobId.isNotBlank()) {
+            module().callAttr("remove_incomplete", jobId, deleteFiles)
+        }
+    }
+
+    suspend fun clearAllIncomplete(): Unit = withContext(Dispatchers.IO) {
+        module().callAttr("clear_all_incomplete")
     }
 
     suspend fun doctorInfo(): DoctorStats = withContext(Dispatchers.IO) {

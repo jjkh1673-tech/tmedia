@@ -14,7 +14,9 @@ import asyncio
 import http.server
 import importlib.util
 import io
+import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -794,5 +796,207 @@ try:
 finally:
     server.shutdown()
     server.server_close()
+
+# ---------------------------------------------------------------------------
+print("G) Crash-safe Incomplete Downloads + Byte-Level Resume (CLI & Android)")
+
+BIG_PAYLOAD = bytes((i * 131) % 256 for i in range(600_000))
+range_requests = []
+drop_first_http = {"drop": True}
+
+
+class ResumeWebHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(len(BIG_PAYLOAD)))
+        self.send_header("Content-Disposition", 'attachment; filename="resume_movie.bin"')
+        self.end_headers()
+
+    def do_GET(self):
+        rng = self.headers.get("Range") or ""
+        if rng.startswith("bytes="):
+            range_requests.append(rng)
+            part = rng[6:].split(",")[0].strip()
+            s_str, e_str = part.split("-", 1)
+            start = int(s_str) if s_str else 0
+            end = int(e_str) if e_str else (len(BIG_PAYLOAD) - 1)
+            chunk = BIG_PAYLOAD[start : end + 1]
+            self.send_response(206)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{start + len(chunk) - 1}/{len(BIG_PAYLOAD)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(len(BIG_PAYLOAD)))
+        self.end_headers()
+        if drop_first_http["drop"]:
+            drop_first_http["drop"] = False
+            # Write first 200,000 bytes and close socket abruptly (simulates network drop / mid-download stop)
+            self.wfile.write(BIG_PAYLOAD[:200_000])
+            self.wfile.flush()
+            return
+        self.wfile.write(BIG_PAYLOAD)
+
+
+inc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ResumeWebHandler)
+inc_url = f"http://127.0.0.1:{inc_srv.server_port}/files/resume_movie.bin"
+threading.Thread(target=inc_srv.serve_forever, daemon=True).start()
+
+inc_cfg = WORK / "inc-cfg"
+inc_cfg.mkdir(exist_ok=True)
+old_cfg_tup = (m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE)
+m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE = inc_cfg, inc_cfg / "config.json", inc_cfg / "session.session"
+(DOWNLOADS / "resume_movie.bin").unlink(missing_ok=True)
+
+try:
+    # 1. Interrupted HTTP download persists record + exact timestamp + remaining bytes + partial file
+    res_fail = run(m.process_web_link(inc_url, opts(interactive=False), Reporter()))
+    ok(res_fail == "failed", "abruptly truncated HTTP download returns failed status")
+    inc_items = m.load_incomplete_items()
+    ok(len(inc_items) == 1, "incomplete.json recorded interrupted HTTP download")
+    item0 = inc_items[0]
+    ok(bool(re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$", item0["updated_at"])),
+       f"exact YYYY-MM-DD HH:MM:SS date & time saved ({item0['updated_at']})")
+    ok(item0["downloaded_bytes"] == 200_000 and item0["total_bytes"] == 600_000 and item0["remaining_bytes"] == 400_000,
+       "exact downloaded (200KB), total (600KB) and remaining (400KB) tracked")
+    ok(Path(item0["part_path"]).is_file() and Path(item0["part_path"]).stat().st_size == 200_000,
+       ".part file preserved on disk for byte-level resume")
+
+    # 2. Opening tmedia --web (web_menu_loop) immediately displays Incomplete section & option [3]
+    captured_choices = []
+    orig_prompt_ask = m.Prompt.ask
+    orig_con_print = m.console.print
+    printed_renders = []
+    m.console.print = lambda obj, *a, **kw: printed_renders.append(obj)
+    def fake_ask_web(prompt_text, choices=None, default=None):
+        captured_choices.append(list(choices or []))
+        return "0"
+    m.Prompt.ask = fake_ask_web
+    try:
+        run(m.web_menu_loop(opts(interactive=True)))
+    finally:
+        m.Prompt.ask = orig_prompt_ask
+        m.console.print = orig_con_print
+    ok(captured_choices and "3" in captured_choices[0], "tmedia --web exposes [3] Incomplete Downloads when items exist")
+    ok(any(getattr(r, "title", "") and "Incomplete Downloads" in str(r.title) for r in printed_renders),
+       "tmedia --web renders Incomplete Downloads panel automatically on startup")
+
+    # 3. Resume via resume_all_incomplete uses Range 206 & cleans incomplete.json on completion
+    run(m.resume_all_incomplete(opts(interactive=False)))
+    ok(any(r.startswith("bytes=200000-") for r in range_requests), f"HTTP Range resume sent bytes=200000- ({range_requests})")
+    ok((DOWNLOADS / "resume_movie.bin").read_bytes() == BIG_PAYLOAD, "resumed file is 100% byte-identical")
+    ok(m.load_incomplete_items() == [], "completed item auto-removed from incomplete.json")
+    ok(not Path(item0["part_path"]).exists(), ".part temp file cleaned up after completion")
+
+    # 4. Opening tmedia --web AFTER completion hides Incomplete panel & option [3]
+    captured_choices2 = []
+    printed_renders2 = []
+    m.console.print = lambda obj, *a, **kw: printed_renders2.append(obj)
+    m.Prompt.ask = lambda prompt_text, choices=None, default=None: (captured_choices2.append(list(choices or [])) or "0")
+    try:
+        run(m.web_menu_loop(opts(interactive=True)))
+    finally:
+        m.Prompt.ask = orig_prompt_ask
+        m.console.print = orig_con_print
+    ok(captured_choices2 and "3" not in captured_choices2[0], "tmedia --web hides [3] once all incomplete items finish")
+    ok(not any("Incomplete Downloads" in str(getattr(r, "title", "")) for r in printed_renders2),
+       "tmedia --web hides Incomplete Downloads panel when list is empty")
+
+    # 5. Interrupted yt-dlp download preserves .part + resumes with continuedl=True & auto-cleans
+    import yt_dlp
+    orig_ydl_cls2 = yt_dlp.YoutubeDL
+    yt_calls = {"n": 0}
+    yt_opts_seen = []
+
+    class ResumableFakeYDL:
+        def __init__(self, ydl_opts):
+            self.opts = ydl_opts
+            yt_opts_seen.append(ydl_opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {
+                "id": "ytres1",
+                "title": "Crash Safe Lecture",
+                "webpage_url": url,
+                "ext": "mp4",
+                "formats": [{"format_id": "22", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "ext": "mp4", "filesize": 10000}],
+            }
+
+        def download(self, urls):
+            yt_calls["n"] += 1
+            home = Path(self.opts["paths"]["home"])
+            part = home / "download.mp4.part"
+            if yt_calls["n"] == 1:
+                part.write_bytes(b"A" * 4000)
+                for h in self.opts.get("progress_hooks", []):
+                    h({"status": "downloading", "downloaded_bytes": 4000, "total_bytes": 10000})
+                raise RuntimeError("power drop simulation")
+            ok(part.is_file() and part.stat().st_size == 4000, "yt-dlp resume still finds 4000B .part in persistent temp_dir")
+            part.unlink(missing_ok=True)
+            (home / "download.mp4").write_bytes(b"A" * 4000 + b"B" * 6000)
+
+    yt_dlp.YoutubeDL = ResumableFakeYDL
+    try:
+        r_yt_fail = run(m.web_download_once("https://youtu.be/ytres1", opts(media_choice="mp4", quality="720"), Reporter()))
+    except m.TMediaError:
+        r_yt_fail = "failed"
+    ok(r_yt_fail == "failed", "interrupted yt-dlp download raises friendly error")
+    yt_inc = m.load_incomplete_items()
+    ok(len(yt_inc) == 1 and yt_inc[0]["downloaded_bytes"] == 4000 and yt_inc[0]["remaining_bytes"] == 6000,
+       "yt-dlp interruption saved 4000B done / 6000B left + temp_dir")
+    ok(yt_opts_seen[-1].get("continuedl") is True, "yt-dlp configures continuedl=True")
+
+    run(m.resume_all_incomplete(opts(media_choice="mp4", quality="720")))
+    ok((DOWNLOADS / "Crash Safe Lecture.mp4").read_bytes() == (b"A" * 4000 + b"B" * 6000),
+       "resumed yt-dlp video saved complete bytes")
+    ok(m.load_incomplete_items() == [], "resumed yt-dlp entry auto-cleaned from incomplete.json")
+    yt_dlp.YoutubeDL = orig_ydl_cls2
+
+    # 6. Android tmedia_android.py incomplete tracking + HTTP Range resume parity
+    android_py_dir = str(Path(__file__).resolve().parent.parent / "android" / "app" / "src" / "main" / "python")
+    if android_py_dir not in sys.path:
+        sys.path.insert(0, android_py_dir)
+    import tmedia_android as ta
+    and_home = WORK / "android-home"
+    and_home.mkdir(exist_ok=True)
+    ta.HOME_DIR = and_home
+    ta.CONFIG_DIR = and_home / ".config" / "tmedia"
+    ta.CONFIG_FILE = ta.CONFIG_DIR / "config.json"
+    ta.SESSION_FILE = ta.CONFIG_DIR / "session.session"
+    ta.INCOMPLETE_FILE = ta.CONFIG_DIR / "incomplete.json"
+    ta.STAGING_DIR = and_home / "staging"
+
+    drop_first_http["drop"] = True
+    res_and1 = json.loads(ta.execute_download(inc_url, "direct_file", title_hint="resume_movie.bin"))
+    ok(not res_and1["ok"], "Android execute_download fails cleanly on mid-stream drop")
+    and_items = json.loads(ta.list_incomplete())["items"]
+    ok(len(and_items) == 1 and and_items[0]["downloaded_bytes"] == 200_000 and and_items[0]["remaining_bytes"] == 400_000,
+       "Android list_incomplete reports exact 200KB done / 400KB remaining + timestamp")
+    res_and2 = json.loads(ta.execute_download(inc_url, "direct_file", title_hint="resume_movie.bin"))
+    ok(res_and2["ok"] and Path(res_and2["file_path"]).read_bytes() == BIG_PAYLOAD,
+       "Android execute_download resumes via HTTP Range to exact 600KB")
+    ta.remove_incomplete(res_and2["job_id"], delete_files=True)
+    ok(json.loads(ta.list_incomplete())["items"] == [], "Android remove_incomplete cleans entry and staging files")
+finally:
+    m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE = old_cfg_tup
+    inc_srv.shutdown()
+    inc_srv.server_close()
 
 print("\n*** V1.5.0 FULL REGRESSION + UNIVERSAL WEB DOWNLOADER SUITE PASSED ***")

@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import http.cookiejar
 import json
 from html.parser import HTMLParser
@@ -68,6 +69,8 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+import threading
+import time
 import unicodedata
 import uuid
 from dataclasses import dataclass, replace as dataclass_replace
@@ -231,6 +234,9 @@ def humanize_error(exc: BaseException) -> str:
     """
     if isinstance(exc, TMediaError):
         return str(exc)
+
+    if isinstance(exc, (KeyboardInterrupt, asyncio.CancelledError)):
+        return "Interrupted by user (stopped mid-download)"
 
     name = type(exc).__name__
     detail = " ".join(str(exc).split())[:180]
@@ -2348,37 +2354,344 @@ async def _run_sync(fn, *args, **kwargs):
     return await loop.run_in_executor(None, lambda: fn(*args, **kwargs))
 
 
+# ---------------------------------------------------------------------------
+# 5b. Crash-safe Incomplete Downloads registry & byte-level resume helpers
+# ---------------------------------------------------------------------------
+
+_INCOMPLETE_LOCK = threading.Lock()
+
+
+def _incomplete_file_path() -> Path:
+    return CONFIG_DIR / "incomplete.json"
+
+
+def _now_local_str() -> str:
+    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _encode_chunk_ranges(chunk_indices) -> list:
+    """Compress integer chunk indices into compact [start, end] inclusive ranges."""
+    nums = sorted(set(int(x) for x in chunk_indices))
+    if not nums:
+        return []
+    ranges = [[nums[0], nums[0]]]
+    for n in nums[1:]:
+        if n == ranges[-1][1] + 1:
+            ranges[-1][1] = n
+        else:
+            ranges.append([n, n])
+    return ranges
+
+
+def _decode_chunk_ranges(ranges) -> set:
+    out = set()
+    for item in ranges or []:
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            a, b = int(item[0]), int(item[1])
+            if 0 <= a <= b and (b - a) <= 2_000_000:
+                out.update(range(a, b + 1))
+        elif isinstance(item, int):
+            out.add(item)
+    return out
+
+
+def _incomplete_job_id(kind: str, destination: Union[Path, str], mode: str = "") -> str:
+    raw = "{0}|{1}|{2}".format(kind, str(destination), mode).encode("utf-8", errors="replace")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _dir_media_bytes(path_str: str) -> int:
+    if not path_str:
+        return 0
+    d = Path(path_str)
+    if not d.is_dir():
+        return 0
+    total = 0
+    try:
+        for child in d.iterdir():
+            if child.is_file():
+                try:
+                    total += child.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _refresh_incomplete_record(rec: dict) -> dict:
+    item = dict(rec)
+    dl = int(item.get("downloaded_bytes") or 0)
+    tot = item.get("total_bytes")
+    try:
+        tot_int = int(tot) if (tot is not None and int(tot) > 0) else None
+    except (TypeError, ValueError):
+        tot_int = None
+
+    if item.get("kind") == "web_ytdlp":
+        disk_b = _dir_media_bytes(item.get("temp_dir") or "")
+        if disk_b > dl:
+            dl = disk_b
+    elif not item.get("sparse"):
+        p_str = item.get("part_path") or ""
+        if p_str:
+            p = Path(p_str)
+            if p.is_file():
+                try:
+                    sz = p.stat().st_size
+                    if sz > dl:
+                        dl = sz
+                except OSError:
+                    pass
+
+    if tot_int and dl > tot_int:
+        dl = tot_int
+
+    rem = max(0, tot_int - dl) if tot_int else None
+    item["downloaded_bytes"] = dl
+    item["total_bytes"] = tot_int
+    item["remaining_bytes"] = rem
+    return item
+
+
+def _save_incomplete_list_unlocked(items: list) -> None:
+    cfg_dir = _incomplete_file_path().parent
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    target = _incomplete_file_path()
+    tmp = cfg_dir / (".incomplete-" + uuid.uuid4().hex + ".json")
+    payload = json.dumps({"version": 1, "items": items}, ensure_ascii=False, indent=2).encode("utf-8")
+    fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(str(tmp), str(target))
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+
+
+def load_incomplete_items() -> list:
+    """Load persisted incomplete downloads refreshed with real partial bytes on disk."""
+    with _INCOMPLETE_LOCK:
+        path = _incomplete_file_path()
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            return []
+        raw_items = data.get("items") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        if not isinstance(raw_items, list):
+            return []
+        out = []
+        for entry in raw_items:
+            if isinstance(entry, dict) and entry.get("id") and entry.get("source_url"):
+                out.append(_refresh_incomplete_record(entry))
+        out.sort(key=lambda x: str(x.get("updated_at") or x.get("started_at") or ""), reverse=True)
+        return out
+
+
+def _get_incomplete_entry(job_id: str) -> Optional[dict]:
+    for item in load_incomplete_items():
+        if item.get("id") == job_id:
+            return item
+    return None
+
+
+def _upsert_incomplete(record: dict) -> None:
+    with _INCOMPLETE_LOCK:
+        path = _incomplete_file_path()
+        existing = []
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(data, dict) and isinstance(data.get("items"), list):
+                    existing = [e for e in data["items"] if isinstance(e, dict) and e.get("id")]
+            except (OSError, ValueError):
+                existing = []
+        rid = record["id"]
+        prev = next((e for e in existing if e.get("id") == rid), None)
+        merged_rec = dict(prev or {})
+        merged_rec.update(record)
+        if prev and prev.get("started_at"):
+            merged_rec["started_at"] = prev["started_at"]
+        rec_clean = _refresh_incomplete_record(merged_rec)
+        kept = [e for e in existing if e.get("id") != rid]
+        kept.insert(0, rec_clean)
+        _save_incomplete_list_unlocked(kept)
+
+
+def _remove_incomplete(job_id: str, cleanup_files: bool = False) -> None:
+    if not job_id:
+        return
+    removed = None
+    with _INCOMPLETE_LOCK:
+        path = _incomplete_file_path()
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            existing = data.get("items") if isinstance(data, dict) else []
+            if not isinstance(existing, list):
+                return
+        except (OSError, ValueError):
+            return
+        kept = []
+        for e in existing:
+            if isinstance(e, dict) and e.get("id") == job_id:
+                removed = e
+            elif isinstance(e, dict):
+                kept.append(e)
+        _save_incomplete_list_unlocked(kept)
+
+    if cleanup_files and isinstance(removed, dict):
+        p_str = removed.get("part_path") or ""
+        if p_str:
+            try:
+                Path(p_str).unlink(missing_ok=True)
+            except OSError:
+                pass
+        td_str = removed.get("temp_dir") or ""
+        if td_str:
+            shutil.rmtree(td_str, ignore_errors=True)
+
+
+def _clear_all_incomplete() -> int:
+    items = load_incomplete_items()
+    count = len(items)
+    for item in items:
+        _remove_incomplete(item.get("id", ""), cleanup_files=True)
+    return count
+
+
+def _format_incomplete_progress(item: dict) -> tuple:
+    dl = int(item.get("downloaded_bytes") or 0)
+    tot = item.get("total_bytes")
+    rem = item.get("remaining_bytes")
+    if tot and int(tot) > 0:
+        pct = min(100.0, (dl * 100.0) / int(tot))
+        done_str = "{0} / {1} ({2:.1f}%)".format(human_size(dl), human_size(int(tot)), pct)
+        rem_str = "{0} left".format(human_size(rem)) if rem is not None else "unknown left"
+    else:
+        done_str = "{0} / unknown".format(human_size(dl))
+        rem_str = "unknown left"
+    return done_str, rem_str
+
+
+def render_incomplete_panel(items: list) -> Panel:
+    """Build a crisp Rich table panel displaying exact timestamps, sizes & remaining bytes."""
+    table = Table(box=None, padding=(0, 1), show_header=True, header_style="bold yellow")
+    table.add_column("#", style="bold cyan", no_wrap=True)
+    table.add_column("Date & Time", style="white", no_wrap=True)
+    table.add_column("File / Title", style="bold white")
+    table.add_column("Downloaded", style="cyan", no_wrap=True)
+    table.add_column("Remaining", style="bold yellow", no_wrap=True)
+    table.add_column("Issue / Status", style="red")
+
+    for idx, item in enumerate(items, 1):
+        when = str(item.get("updated_at") or item.get("started_at") or "-")
+        mode_tag = str(item.get("quality_label") or item.get("mode") or item.get("kind") or "").upper()
+        title_raw = str(item.get("title") or item.get("filename") or item.get("source_url") or "item")
+        label = shorten(title_raw, 34)
+        if mode_tag:
+            label = "{0} [{1}]".format(label, mode_tag)
+        done_str, rem_str = _format_incomplete_progress(item)
+        reason = shorten(str(item.get("reason") or "Stopped mid-download"), 36)
+        table.add_row("[{0}]".format(idx), when, label, done_str, rem_str, reason)
+
+    return Panel(
+        table,
+        title="Incomplete Downloads ({0}) — resume from exact position".format(len(items)),
+        border_style="yellow",
+        title_align="left",
+    )
+
+
 async def download_http_file(
     probe: WebProbe,
     opts: Options,
     reporter,
     convert_mp3: bool = False,
     transcode_height: Optional[int] = None,
+    original_url: Optional[str] = None,
+    resume_entry: Optional[dict] = None,
 ) -> str:
-    """Stream any direct HTTP(S) file to disk atomically with a Rich progress bar."""
+    """Stream any HTTP(S) file atomically with HTTP Range resume & crash-safe incomplete tracking."""
     forced_ext = ".mp3" if convert_mp3 else (".mp4" if transcode_height else None)
-    filename = _derive_http_filename(probe, forced_ext=forced_ext)
-    destination = (opts.output / filename).resolve()
-    if destination.parent != opts.output.resolve():
+    filename = (
+        str(resume_entry["filename"])
+        if (resume_entry and resume_entry.get("filename"))
+        else _derive_http_filename(probe, forced_ext=forced_ext)
+    )
+    destination = (
+        Path(resume_entry["destination"]).resolve()
+        if (resume_entry and resume_entry.get("destination"))
+        else (opts.output / filename).resolve()
+    )
+    expected_parent = Path(resume_entry["output_dir"]).resolve() if (resume_entry and resume_entry.get("output_dir")) else opts.output.resolve()
+    if destination.parent != expected_parent:
         raise TMediaError("Refusing to write outside the download directory (unsafe filename).")
 
     if decide_existing(destination, opts, reporter) == "skip":
-        reporter.say("[!] Skipped: '{0}' already exists in {1}".format(filename, opts.output), "yellow")
+        reporter.say("[!] Skipped: '{0}' already exists in {1}".format(filename, destination.parent), "yellow")
         return "skipped"
+
+    mode_tag = "mp3" if convert_mp3 else ("{0}p".format(transcode_height) if transcode_height else "file")
+    job_id = (resume_entry or {}).get("id") or _incomplete_job_id("web_http", destination, mode_tag)
+    existing_rec = resume_entry or _get_incomplete_entry(job_id)
+
+    raw_part = (
+        Path(existing_rec["part_path"])
+        if (existing_rec and existing_rec.get("part_path"))
+        else (destination.parent / (".tmedia-" + job_id + ".part"))
+    )
+    proc_part = destination.parent / (".tmedia-pp-" + job_id + (".mp3" if convert_mp3 else ".mp4"))
+    existing_bytes = raw_part.stat().st_size if raw_part.is_file() else 0
+    initial_total = probe.content_length or ((existing_rec or {}).get("total_bytes") if existing_rec else None)
 
     if opts.interactive:
         grid = Table.grid(padding=(0, 2))
         grid.add_row(Text("Filename", style="dim"), Text(filename, style="bold white"))
-        grid.add_row(Text("Size", style="dim"), Text(human_size(probe.content_length), style="white"))
+        grid.add_row(Text("Size", style="dim"), Text(human_size(initial_total), style="white"))
+        if existing_bytes > 0:
+            grid.add_row(Text("Resuming from", style="dim"), Text(human_size(existing_bytes), style="bold green"))
         grid.add_row(Text("Type", style="dim"), Text(probe.content_type or "file", style="white"))
         grid.add_row(Text("Source", style="dim"), Text(shorten(probe.final_url, 64), style="dim"))
         grid.add_row(Text("Save to", style="dim"), Text(str(destination), style="cyan"))
         reporter.info(Panel(grid, title="Web file found", border_style="cyan", title_align="left"))
 
-    raw_part = opts.output / (".tmedia-" + uuid.uuid4().hex + ".part")
-    proc_part = opts.output / (".tmedia-pp-" + uuid.uuid4().hex + (".mp3" if convert_mp3 else ".mp4"))
-    task = reporter.new_file(filename, probe.content_length)
+    source_url = (existing_rec or {}).get("source_url") or original_url or probe.final_url
+    base_record = {
+        "id": job_id,
+        "kind": "web_http",
+        "source_url": source_url,
+        "final_url": probe.final_url,
+        "title": filename,
+        "filename": filename,
+        "destination": str(destination),
+        "output_dir": str(destination.parent),
+        "part_path": str(raw_part),
+        "mode": mode_tag,
+        "quality_label": mode_tag.upper(),
+        "convert_mp3": bool(convert_mp3),
+        "transcode_height": transcode_height,
+        "content_type": probe.content_type or (existing_rec or {}).get("content_type") or "",
+        "downloaded_bytes": existing_bytes,
+        "total_bytes": initial_total,
+        "started_at": (existing_rec or {}).get("started_at") or _now_local_str(),
+        "updated_at": _now_local_str(),
+        "reason": "Interrupted while downloading (power loss / crash / stop)",
+    }
+    _upsert_incomplete(base_record)
+
+    task = reporter.new_file(filename, initial_total)
+    if existing_bytes > 0:
+        reporter.update(task, existing_bytes)
     loop = asyncio.get_running_loop()
+    state_track = {"received": existing_bytes, "total": initial_total, "last_flush": time.monotonic()}
 
     def _set_http_progress(completed: int, total: Optional[int]) -> None:
         if total and total > 0:
@@ -2387,17 +2700,65 @@ async def download_http_file(
             reporter.update(task, completed)
 
     def _stream_sync():
+        resume_from = raw_part.stat().st_size if raw_part.is_file() else 0
+        if initial_total and resume_from == initial_total and resume_from > 0:
+            state_track["received"] = resume_from
+            state_track["total"] = initial_total
+            return resume_from, initial_total
+
         opener = _make_http_opener()
-        req = Request(
-            probe.final_url,
-            headers={"User-Agent": _WEB_USER_AGENT, "Accept": "*/*", "Connection": "close"},
-            method="GET",
-        )
-        received = 0
-        with opener.open(req, timeout=30) as resp:
+        headers = {"User-Agent": _WEB_USER_AGENT, "Accept": "*/*", "Connection": "close"}
+        if resume_from > 0:
+            headers["Range"] = "bytes={0}-".format(resume_from)
+        req = Request(probe.final_url, headers=headers, method="GET")
+
+        try:
+            resp = opener.open(req, timeout=30)
+        except HTTPError as http_exc:
+            if http_exc.code == 416 and resume_from > 0:
+                cr = http_exc.headers.get("Content-Range") or ""
+                if "/" in cr:
+                    tot_part = cr.rsplit("/", 1)[1].strip()
+                    if tot_part.isdigit() and int(tot_part) == resume_from:
+                        state_track["received"] = resume_from
+                        state_track["total"] = int(tot_part)
+                        return resume_from, int(tot_part)
+                # Restart cleanly from byte 0 if range mismatch
+                resume_from = 0
+                req = Request(probe.final_url, headers={"User-Agent": _WEB_USER_AGENT, "Accept": "*/*", "Connection": "close"}, method="GET")
+                resp = opener.open(req, timeout=30)
+            else:
+                raise
+
+        with resp:
+            status = getattr(resp, "status", 200)
+            cr = resp.headers.get("Content-Range") or ""
             total_hdr = resp.headers.get("Content-Length")
-            total = int(total_hdr) if (total_hdr and total_hdr.strip().isdigit()) else probe.content_length
-            fd = os.open(str(raw_part), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            content_len = int(total_hdr) if (total_hdr and total_hdr.strip().isdigit()) else None
+
+            if resume_from > 0 and status == 206:
+                received = resume_from
+                if "/" in cr and cr.rsplit("/", 1)[1].strip().isdigit():
+                    total = int(cr.rsplit("/", 1)[1].strip())
+                elif content_len is not None:
+                    total = resume_from + content_len
+                else:
+                    total = initial_total
+                flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
+            else:
+                received = 0
+                total = content_len or initial_total
+                flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC
+
+            state_track["received"] = received
+            state_track["total"] = total
+            if total != base_record.get("total_bytes") or received != base_record.get("downloaded_bytes"):
+                base_record["total_bytes"] = total
+                base_record["downloaded_bytes"] = received
+                base_record["updated_at"] = _now_local_str()
+                _upsert_incomplete(base_record)
+
+            fd = os.open(str(raw_part), flags, 0o600)
             try:
                 while True:
                     chunk = resp.read(128 * 1024)
@@ -2405,22 +2766,32 @@ async def download_http_file(
                         break
                     os.write(fd, chunk)
                     received += len(chunk)
+                    state_track["received"] = received
+                    state_track["total"] = total
                     try:
                         loop.call_soon_threadsafe(_set_http_progress, received, total)
                     except RuntimeError:
                         pass
+                    now_m = time.monotonic()
+                    if now_m - state_track["last_flush"] >= 1.0:
+                        state_track["last_flush"] = now_m
+                        base_record["downloaded_bytes"] = received
+                        base_record["total_bytes"] = total
+                        base_record["updated_at"] = _now_local_str()
+                        _upsert_incomplete(base_record)
                 os.fsync(fd)
             finally:
                 os.close(fd)
         return received, total
 
+    completed_ok = False
     try:
         received, expected = await _run_sync(_stream_sync)
         if not raw_part.exists() or received == 0:
             raise TMediaError("Server returned an empty file for {0}.".format(filename))
         if expected and received != expected:
             raise TMediaError(
-                "Incomplete download ({0} of {1}). Partial file removed.".format(
+                "Incomplete download ({0} of {1}). Saved in Incomplete list for resume.".format(
                     human_size(received), human_size(expected)
                 )
             )
@@ -2450,9 +2821,19 @@ async def download_http_file(
 
         os.replace(str(final_temp), str(destination))
         apply_metadata(destination, None)
+        completed_ok = True
+    except BaseException as exc:
+        base_record["downloaded_bytes"] = raw_part.stat().st_size if raw_part.is_file() else state_track["received"]
+        base_record["total_bytes"] = state_track["total"]
+        base_record["updated_at"] = _now_local_str()
+        base_record["reason"] = humanize_error(exc)
+        _upsert_incomplete(base_record)
+        raise
     finally:
-        raw_part.unlink(missing_ok=True)
         proc_part.unlink(missing_ok=True)
+        if completed_ok:
+            raw_part.unlink(missing_ok=True)
+            _remove_incomplete(job_id)
         reporter.finish_file(task)
 
     reporter.say("[+] Saved -> {0}  ({1})".format(destination, human_size(destination.stat().st_size)), "bold green")
@@ -2500,30 +2881,88 @@ async def _download_ytdlp_entry(
     quality: Optional[VideoQuality],
     opts: Options,
     reporter,
+    resume_entry: Optional[dict] = None,
 ) -> str:
-    """Download one extracted yt-dlp entry atomically into opts.output."""
+    """Download one extracted yt-dlp entry atomically with continuedl resume & crash-safe tracking."""
     import yt_dlp  # type: ignore
 
     has_ffmpeg = bool(shutil.which("ffmpeg"))
     title_raw = info.get("title") or info.get("id") or "media"
     ext = ".mp3" if (mode == "mp3" and has_ffmpeg) else (".mp4" if mode == "mp4" else ("." + (info.get("ext") or "m4a")))
     clean_title = re.sub(r"\s+", " ", re.sub(r"[\x00/\\<>:\"|?*]+", " ", str(title_raw))).strip() or "media"
-    dest_name = safe_filename(clean_title + ext)
-    destination = (opts.output / dest_name).resolve()
-    if destination.parent != opts.output.resolve():
+    dest_name = (
+        str(resume_entry["filename"])
+        if (resume_entry and resume_entry.get("filename"))
+        else safe_filename(clean_title + ext)
+    )
+    out_dir = Path(resume_entry["output_dir"]).resolve() if (resume_entry and resume_entry.get("output_dir")) else opts.output.resolve()
+    destination = (
+        Path(resume_entry["destination"]).resolve()
+        if (resume_entry and resume_entry.get("destination"))
+        else (out_dir / dest_name).resolve()
+    )
+    if destination.parent != out_dir:
         raise TMediaError("Refusing to write outside the download directory (unsafe filename).")
 
     if decide_existing(destination, opts, reporter) == "skip":
-        reporter.say("[!] Skipped: '{0}' already exists in {1}".format(dest_name, opts.output), "yellow")
+        reporter.say("[!] Skipped: '{0}' already exists in {1}".format(dest_name, out_dir), "yellow")
         return "skipped"
 
     if mode == "mp3" and not has_ffmpeg:
         reporter.say("[i] ffmpeg not found — saving native audio format instead of MP3.", "yellow")
 
-    temp_dir = opts.output / (".tmedia-yt-" + uuid.uuid4().hex)
+    q_tag = quality.label if quality else ("MP3" if mode == "mp3" else "Best")
+    job_id = (resume_entry or {}).get("id") or _incomplete_job_id("web_ytdlp", destination, mode)
+    existing_rec = resume_entry or _get_incomplete_entry(job_id)
+
+    temp_dir = (
+        Path(existing_rec["temp_dir"])
+        if (existing_rec and existing_rec.get("temp_dir"))
+        else (out_dir / (".tmedia-yt-" + job_id))
+    )
     temp_dir.mkdir(parents=True, exist_ok=True)
-    task = reporter.new_file(dest_name, quality.size_bytes if quality else None)
+    disk_bytes = _dir_media_bytes(str(temp_dir))
+    initial_total = (quality.size_bytes if quality else None) or ((existing_rec or {}).get("total_bytes") if existing_rec else None)
+
+    fmt_spec = (
+        "bestaudio/best"
+        if mode == "mp3"
+        else (
+            (quality.format_spec if quality else None)
+            or (existing_rec or {}).get("format_spec")
+            or ("bestvideo+bestaudio/best" if has_ffmpeg else "best[vcodec!=none][acodec!=none]/best")
+        )
+    )
+    base_record = {
+        "id": job_id,
+        "kind": "web_ytdlp",
+        "source_url": (existing_rec or {}).get("source_url") or entry_url,
+        "title": str(title_raw) if title_raw != "media" else ((existing_rec or {}).get("title") or dest_name),
+        "filename": dest_name,
+        "destination": str(destination),
+        "output_dir": str(out_dir),
+        "temp_dir": str(temp_dir),
+        "mode": mode,
+        "quality_label": (existing_rec or {}).get("quality_label") or q_tag,
+        "quality_height": (quality.height if quality else None) or (existing_rec or {}).get("quality_height"),
+        "format_spec": fmt_spec,
+        "downloaded_bytes": max(disk_bytes, int((existing_rec or {}).get("downloaded_bytes") or 0)),
+        "total_bytes": initial_total,
+        "started_at": (existing_rec or {}).get("started_at") or _now_local_str(),
+        "updated_at": _now_local_str(),
+        "reason": "Interrupted while downloading (power loss / crash / stop)",
+    }
+    _upsert_incomplete(base_record)
+
+    task = reporter.new_file(dest_name, initial_total)
+    if base_record["downloaded_bytes"] > 0:
+        reporter.update(task, base_record["downloaded_bytes"])
     loop = asyncio.get_running_loop()
+    state_track = {
+        "downloaded": base_record["downloaded_bytes"],
+        "total": initial_total,
+        "last_flush": time.monotonic(),
+    }
 
     def _set_progress(completed: int, total: Optional[int]) -> None:
         if total and total > 0:
@@ -2539,16 +2978,27 @@ async def _download_ytdlp_entry(
                 tot_int = int(tot) if tot and float(tot) > 0 else None
             except (TypeError, ValueError):
                 tot_int = None
+            state_track["downloaded"] = max(dl, _dir_media_bytes(str(temp_dir)))
+            if tot_int:
+                state_track["total"] = tot_int
             try:
                 loop.call_soon_threadsafe(_set_progress, dl, tot_int)
             except RuntimeError:
                 pass
+            now_m = time.monotonic()
+            if now_m - state_track["last_flush"] >= 1.0:
+                state_track["last_flush"] = now_m
+                base_record["downloaded_bytes"] = state_track["downloaded"]
+                base_record["total_bytes"] = state_track["total"]
+                base_record["updated_at"] = _now_local_str()
+                _upsert_incomplete(base_record)
 
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
         "noplaylist": True,
+        "continuedl": True,
         "logger": _SilentYtdlpLogger(),
         "progress_hooks": [progress_hook],
         "paths": {"home": str(temp_dir), "temp": str(temp_dir)},
@@ -2559,7 +3009,7 @@ async def _download_ytdlp_entry(
     }
 
     if mode == "mp3":
-        ydl_opts["format"] = "bestaudio/best"
+        ydl_opts["format"] = fmt_spec
         if has_ffmpeg:
             ydl_opts["postprocessors"] = [
                 {
@@ -2569,9 +3019,7 @@ async def _download_ytdlp_entry(
                 }
             ]
     else:
-        ydl_opts["format"] = (
-            quality.format_spec if quality else ("bestvideo+bestaudio/best" if has_ffmpeg else "best[vcodec!=none][acodec!=none]/best")
-        )
+        ydl_opts["format"] = fmt_spec
         if has_ffmpeg:
             ydl_opts["merge_output_format"] = "mp4"
 
@@ -2579,9 +3027,13 @@ async def _download_ytdlp_entry(
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([entry_url])
 
+    completed_ok = False
     try:
         await _run_sync(_do_download)
-        candidates = [p for p in temp_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
+        candidates = [
+            p for p in temp_dir.iterdir()
+            if p.is_file() and not p.name.endswith((".part", ".ytdl"))
+        ]
         if not candidates:
             raise TMediaError("Download produced no output file.")
         produced = max(candidates, key=lambda p: p.stat().st_size)
@@ -2592,17 +3044,26 @@ async def _download_ytdlp_entry(
         if actual_ext and actual_ext != destination.suffix.lower():
             destination = destination.with_suffix(actual_ext)
             if decide_existing(destination, opts, reporter) == "skip":
-                reporter.say("[!] Skipped: '{0}' already exists in {1}".format(destination.name, opts.output), "yellow")
+                reporter.say("[!] Skipped: '{0}' already exists in {1}".format(destination.name, out_dir), "yellow")
+                completed_ok = True
                 return "skipped"
 
         os.replace(str(produced), str(destination))
         apply_metadata(destination, None)
-    except Exception as exc:
-        if isinstance(exc, TMediaError):
+        completed_ok = True
+    except BaseException as exc:
+        base_record["downloaded_bytes"] = max(state_track["downloaded"], _dir_media_bytes(str(temp_dir)))
+        base_record["total_bytes"] = state_track["total"]
+        base_record["updated_at"] = _now_local_str()
+        base_record["reason"] = humanize_error(exc)
+        _upsert_incomplete(base_record)
+        if isinstance(exc, (TMediaError, KeyboardInterrupt, asyncio.CancelledError)):
             raise
         raise TMediaError("Web media download failed: {0}".format(humanize_error(exc)))
     finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        if completed_ok:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            _remove_incomplete(job_id)
         reporter.finish_file(task)
 
     reporter.say("[+] Saved -> {0}  ({1})".format(destination, human_size(destination.stat().st_size)), "bold green")
@@ -2696,12 +3157,12 @@ async def web_download_once(raw_url: str, opts: Options, reporter, depth: int = 
     probe = await _run_sync(probe_http_url, url)
 
     if _is_direct_file_probe(probe, url):
-        return await download_http_file(probe, opts, reporter)
+        return await download_http_file(probe, opts, reporter, original_url=url)
 
     if _is_audio_probe(probe, url):
         want_mp3 = (opts.media_choice == "mp3") and _url_ext(probe.final_url if probe else url) != ".mp3"
         if probe is not None:
-            return await download_http_file(probe, opts, reporter, convert_mp3=want_mp3)
+            return await download_http_file(probe, opts, reporter, convert_mp3=want_mp3, original_url=url)
 
     target_url = probe.final_url if probe else url
     info = None
@@ -2754,6 +3215,7 @@ async def web_download_once(raw_url: str, opts: Options, reporter, depth: int = 
                 probe, opts, reporter,
                 convert_mp3=(mode == "mp3"),
                 transcode_height=(chosen_q.transcode_height if chosen_q else None),
+                original_url=url,
             )
 
         entry_url = info.get("webpage_url") or target_url
@@ -2768,6 +3230,7 @@ async def web_download_once(raw_url: str, opts: Options, reporter, depth: int = 
             probe, opts, reporter,
             convert_mp3=(mode == "mp3"),
             transcode_height=(chosen_q.transcode_height if chosen_q else None),
+            original_url=url,
         )
 
     if depth < 1 and (probe is None or probe.content_type in {"text/html", "application/xhtml+xml", ""}):
@@ -2807,6 +3270,9 @@ async def process_web_link(raw_url: str, opts: Options, reporter) -> str:
     except TMediaError as exc:
         reporter.say("[!] Error: {0}".format(exc), "bold red")
         return "failed"
+    except KeyboardInterrupt:
+        reporter.say("[i] Interrupted mid-download — saved to Incomplete Downloads.", "yellow")
+        return "failed"
     except Exception as exc:
         reporter.say("[!] Error: {0}".format(humanize_error(exc)), "bold red")
         return "failed"
@@ -2833,14 +3299,20 @@ class Options:
     quality: Optional[str] = None       # None | '1080' | '720' | 'best'
 
 
-async def parallel_download(client, document, tmp: Path, size: int, reporter, task) -> bool:
+async def parallel_download(
+    client,
+    document,
+    tmp: Path,
+    size: int,
+    reporter,
+    task,
+    completed_chunks: Optional[set] = None,
+    on_progress=None,
+) -> bool:
     """
     Fast path: ``workers`` concurrent strided ``iter_download`` streams, each
     writing its own chunks with ``os.pwrite`` into a pre-allocated temp file.
-
-    Returns False (after cleaning up) on *any* problem so the caller can fall
-    back to Telethon's ``download_media``. This covers CDN-redirected files,
-    expired file references, older Telethon builds and odd media types.
+    Supports chunk-set resume across interruptions/reboots.
     """
     if size <= 0 or not isinstance(document, types.Document):
         return False
@@ -2852,14 +3324,24 @@ async def parallel_download(client, document, tmp: Path, size: int, reporter, ta
         thumb_size="",
     )
     chunk = CHUNK_SIZE
-    workers = max(1, min(max(1, reporter.workers), math.ceil(size / chunk)))
+    total_chunks = math.ceil(size / chunk)
+    workers = max(1, min(max(1, reporter.workers), total_chunks))
     stride = workers * chunk
-    completed = 0
+    can_resume_existing = bool(completed_chunks) and tmp.exists() and tmp.stat().st_size == size
+    done_set = {int(c) for c in (completed_chunks or set()) if 0 <= int(c) < total_chunks} if can_resume_existing else set()
+    completed = sum(min(chunk, size - c * chunk) for c in done_set)
+    if completed > 0:
+        reporter.update(task, completed)
     fd = -1
 
     async def worker(index: int) -> None:
         nonlocal completed
-        offset = index * chunk
+        k = index
+        while k < total_chunks and k in done_set:
+            k += workers
+        if k >= total_chunks:
+            return
+        offset = k * chunk
         parts = math.ceil((size - offset) / stride)
         stream = client.iter_download(
             location,
@@ -2879,16 +3361,24 @@ async def parallel_download(client, document, tmp: Path, size: int, reporter, ta
                     data = data[: size - position]
                 if not data:
                     break
-                os.pwrite(fd, data, position)
+                c_idx = position // chunk
+                if c_idx not in done_set:
+                    os.pwrite(fd, data, position)
+                    done_set.add(c_idx)
+                    completed += len(data)
+                    reporter.update(task, completed)
+                    if on_progress is not None:
+                        on_progress(completed, done_set)
                 position += stride
-                completed += len(data)
-                reporter.update(task, completed)
         finally:
             await stream.close()
 
     try:
-        fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        os.ftruncate(fd, size)  # sparse pre-allocation; pwrite fills the holes
+        if can_resume_existing:
+            fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY, 0o600)
+        else:
+            fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            os.ftruncate(fd, size)  # sparse pre-allocation; pwrite fills the holes
         tasks = [asyncio.create_task(worker(i)) for i in range(workers)]
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
         for pending_task in pending:
@@ -2982,8 +3472,8 @@ def save_text_post(info: TextInfo, link: TelegramLink, opts: Options, reporter) 
     return "downloaded"
 
 
-async def download_once(client, link: TelegramLink, opts: Options, reporter) -> str:
-    """Fetch + save one link (media or text-only). Returns 'downloaded', 'skipped' or raises."""
+async def download_once(client, link: TelegramLink, opts: Options, reporter, resume_entry: Optional[dict] = None) -> str:
+    """Fetch + save one link (media or text-only) with crash-safe resume. Returns 'downloaded', 'skipped' or raises."""
     message = await resolve_message(client, link)
 
     if opts.text_only:
@@ -3013,59 +3503,211 @@ async def download_once(client, link: TelegramLink, opts: Options, reporter) -> 
             )
         raise media_err
 
-    destination = (opts.output / info.name).resolve()
-    if destination.parent != opts.output.resolve():
+    out_dir = Path(resume_entry["output_dir"]).resolve() if (resume_entry and resume_entry.get("output_dir")) else opts.output.resolve()
+    destination = (
+        Path(resume_entry["destination"]).resolve()
+        if (resume_entry and resume_entry.get("destination"))
+        else (out_dir / info.name).resolve()
+    )
+    if destination.parent != out_dir:
         raise TMediaError("Refusing to write outside the download directory (unsafe filename).")
 
     if decide_existing(destination, opts, reporter) == "skip":
-        reporter.say("[!] Skipped: '{0}' already exists in {1}".format(info.name, opts.output), "yellow")
+        reporter.say("[!] Skipped: '{0}' already exists in {1}".format(info.name, out_dir), "yellow")
         return "skipped"
 
     if opts.interactive:
         reporter.info(media_panel(info, destination, link))
 
-    # Short hidden temp name: immune to NAME_MAX limits and to Telethon's
-    # "file (1).ext" auto-renaming. os.replace() makes the final write atomic.
-    tmp = opts.output / (".tmedia-" + uuid.uuid4().hex + ".part")
+    job_id = (resume_entry or {}).get("id") or _incomplete_job_id("telegram", destination, "tg")
+    existing_rec = resume_entry or _get_incomplete_entry(job_id)
+
+    tmp = (
+        Path(existing_rec["part_path"])
+        if (existing_rec and existing_rec.get("part_path"))
+        else (out_dir / (".tmedia-" + job_id + ".part"))
+    )
+    fallback_tmp = out_dir / (".tmedia-" + job_id + "-fb.part")
+    prior_chunks = _decode_chunk_ranges((existing_rec or {}).get("completed_chunks")) if (existing_rec and existing_rec.get("sparse")) else set()
+    prior_done = int((existing_rec or {}).get("downloaded_bytes") or 0)
+    if not (existing_rec and existing_rec.get("sparse")) and tmp.is_file():
+        prior_done = max(prior_done, tmp.stat().st_size)
+
+    base_record = {
+        "id": job_id,
+        "kind": "telegram",
+        "source_url": (existing_rec or {}).get("source_url") or link.raw,
+        "title": info.name,
+        "filename": info.name,
+        "destination": str(destination),
+        "output_dir": str(out_dir),
+        "part_path": str(tmp),
+        "mode": "telegram",
+        "quality_label": "TG",
+        "sparse": bool(opts.parallel and info.size and isinstance(info.document, types.Document)),
+        "completed_chunks": _encode_chunk_ranges(prior_chunks),
+        "downloaded_bytes": prior_done,
+        "total_bytes": info.size,
+        "started_at": (existing_rec or {}).get("started_at") or _now_local_str(),
+        "updated_at": _now_local_str(),
+        "reason": "Interrupted while downloading (power loss / crash / stop)",
+    }
+    _upsert_incomplete(base_record)
+
     task = reporter.new_file(info.name, info.size)
+    if prior_done > 0:
+        reporter.update(task, prior_done)
+    state_track = {
+        "downloaded": prior_done,
+        "chunks": set(prior_chunks),
+        "sparse": base_record["sparse"],
+        "part_path": tmp,
+        "last_flush": time.monotonic(),
+    }
+
+    def _flush_tg(done_b: int, chunk_set: Optional[set] = None, force: bool = False) -> None:
+        now_m = time.monotonic()
+        if not force and (now_m - state_track["last_flush"] < 1.0):
+            return
+        state_track["last_flush"] = now_m
+        state_track["downloaded"] = done_b
+        if chunk_set is not None:
+            state_track["chunks"] = set(chunk_set)
+            base_record["completed_chunks"] = _encode_chunk_ranges(chunk_set)
+            base_record["sparse"] = True
+        base_record["part_path"] = str(state_track["part_path"])
+        base_record["downloaded_bytes"] = done_b
+        base_record["updated_at"] = _now_local_str()
+        _upsert_incomplete(base_record)
+
+    completed_ok = False
+    final_part = tmp
     try:
         used_parallel = False
-        if opts.parallel and info.size:
-            used_parallel = await parallel_download(client, info.document, tmp, info.size, reporter, task)
+        if opts.parallel and info.size and isinstance(info.document, types.Document):
+            def on_par_progress(done_b, c_set):
+                state_track["downloaded"] = done_b
+                state_track["chunks"] = set(c_set)
+                _flush_tg(done_b, c_set)
+
+            used_parallel = await parallel_download(
+                client,
+                info.document,
+                tmp,
+                info.size,
+                reporter,
+                task,
+                completed_chunks=prior_chunks if prior_chunks else None,
+                on_progress=on_par_progress,
+            )
 
         if not used_parallel:
-            # Robust path: handles photos, stickers, web media, thumbnails,
-            # CDN redirects and expired file references itself.
-            reporter.reset(task)
+            # Determine sequential resume target without destroying prior sparse chunks if any
+            had_sparse_progress = bool(state_track["chunks"]) and tmp.is_file()
+            seq_target = fallback_tmp if had_sparse_progress else tmp
+            seq_existing = seq_target.stat().st_size if seq_target.is_file() else 0
 
-            def on_progress(received, total):
+            if (
+                not (existing_rec and existing_rec.get("sparse"))
+                and isinstance(info.document, types.Document)
+                and info.size
+                and 0 < seq_existing < info.size
+                and not getattr(info, "target", None)
+            ):
+                # Sequential byte-offset resume via iter_download
+                reporter.say("[i] Resuming Telegram stream from {0}…".format(human_size(seq_existing)), "cyan")
+                location = types.InputDocumentFileLocation(
+                    id=info.document.id,
+                    access_hash=info.document.access_hash,
+                    file_reference=info.document.file_reference,
+                    thumb_size="",
+                )
+                received = seq_existing
                 reporter.update(task, received)
+                state_track["sparse"] = False
+                state_track["part_path"] = seq_target
+                stream = client.iter_download(
+                    location,
+                    offset=seq_existing,
+                    request_size=CHUNK_SIZE,
+                    file_size=info.size,
+                    dc_id=getattr(info.document, "dc_id", None),
+                )
+                fd = os.open(str(seq_target), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+                try:
+                    async for piece in stream:
+                        data = bytes(piece)
+                        if received + len(data) > info.size:
+                            data = data[: info.size - received]
+                        if not data:
+                            break
+                        os.write(fd, data)
+                        received += len(data)
+                        state_track["downloaded"] = received
+                        reporter.update(task, received)
+                        _flush_tg(received)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                    await stream.close()
+                final_part = seq_target
+            else:
+                reporter.reset(task)
+                if not had_sparse_progress:
+                    state_track["sparse"] = False
+                    state_track["part_path"] = seq_target
 
-            result = await client.download_media(
-                info.target or message, file=str(tmp), progress_callback=on_progress
-            )
-            if isinstance(result, (str, Path)) and Path(result) != tmp:
-                os.replace(str(result), tmp)
+                def on_progress(received, total):
+                    reporter.update(task, received)
+                    if not had_sparse_progress:
+                        state_track["downloaded"] = received
+                        _flush_tg(received)
 
-        if not tmp.exists() or tmp.stat().st_size == 0:
+                result = await client.download_media(
+                    info.target or message, file=str(seq_target), progress_callback=on_progress
+                )
+                if isinstance(result, (str, Path)) and Path(result) != seq_target:
+                    os.replace(str(result), seq_target)
+                final_part = seq_target
+
+        if not final_part.exists() or final_part.stat().st_size == 0:
             raise TMediaError("Telegram returned an empty file for message #{0}.".format(link.message_id))
-        if info.document is not None and info.size and tmp.stat().st_size != info.size:
+        if info.document is not None and info.size and final_part.stat().st_size != info.size:
             raise TMediaError(
-                "Incomplete download ({0} of {1} bytes). Removed the partial file; please retry.".format(
-                    human_size(tmp.stat().st_size), human_size(info.size)
+                "Incomplete download ({0} of {1} bytes). Saved in Incomplete list for resume.".format(
+                    human_size(final_part.stat().st_size), human_size(info.size)
                 )
             )
 
-        os.replace(tmp, destination)
+        os.replace(final_part, destination)
         apply_metadata(destination, info.date)
+        completed_ok = True
         reporter.say("[+] Saved: {0}  ({1})".format(destination, human_size(destination.stat().st_size)), "bold green")
         return "downloaded"
+    except BaseException as exc:
+        if state_track["chunks"]:
+            base_record["completed_chunks"] = _encode_chunk_ranges(state_track["chunks"])
+            base_record["sparse"] = True
+            base_record["part_path"] = str(tmp)
+            base_record["downloaded_bytes"] = state_track["downloaded"]
+        else:
+            p_cur = state_track["part_path"]
+            base_record["sparse"] = False
+            base_record["part_path"] = str(p_cur)
+            base_record["downloaded_bytes"] = p_cur.stat().st_size if p_cur.is_file() else state_track["downloaded"]
+        base_record["updated_at"] = _now_local_str()
+        base_record["reason"] = humanize_error(exc)
+        _upsert_incomplete(base_record)
+        raise
     finally:
         reporter.finish_file(task)
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if completed_ok:
+            for p_clean in (tmp, fallback_tmp):
+                try:
+                    p_clean.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            _remove_incomplete(job_id)
 
 
 async def process_link(client, link: TelegramLink, opts: Options, reporter) -> str:
@@ -3077,6 +3719,9 @@ async def process_link(client, link: TelegramLink, opts: Options, reporter) -> s
             return await download_once(client, link, opts, reporter)
         except TMediaError as exc:
             reporter.say("[!] Error: {0}".format(exc), "bold red")
+            return "failed"
+        except KeyboardInterrupt:
+            reporter.say("[i] Interrupted mid-download — saved to Incomplete Downloads.", "yellow")
             return "failed"
         except Exception as exc:
             seconds = flood_seconds(exc)
@@ -3414,31 +4059,189 @@ async def web_batch_mode(opts: Options, batch_file: Optional[Path] = None) -> No
         reporter.info(Panel(summary, title="Web batch summary", border_style="cyan", title_align="left"))
 
 
+async def resume_incomplete_entry(entry: dict, opts: Options, reporter, client=None) -> str:
+    """Resume a single persisted incomplete download from its exact byte/chunk offset."""
+    kind = entry.get("kind") or "web_http"
+    out_dir = Path(entry.get("output_dir") or opts.output).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    resumed_opts = dataclass_replace(opts, output=out_dir.resolve(), interactive=False)
+    url = str(entry.get("source_url") or "")
+
+    try:
+        if kind == "web_http":
+            probe = await _run_sync(probe_http_url, url)
+            if probe is None:
+                probe = WebProbe(
+                    url=url,
+                    final_url=str(entry.get("final_url") or url),
+                    content_type=str(entry.get("content_type") or "application/octet-stream"),
+                    content_length=entry.get("total_bytes"),
+                    disposition_name=entry.get("filename"),
+                    status=200,
+                )
+            return await download_http_file(
+                probe,
+                resumed_opts,
+                reporter,
+                convert_mp3=bool(entry.get("convert_mp3")),
+                transcode_height=entry.get("transcode_height"),
+                original_url=url,
+                resume_entry=entry,
+            )
+
+        if kind == "web_ytdlp":
+            mode = str(entry.get("mode") or "mp4")
+            q_obj = VideoQuality(
+                label=str(entry.get("quality_label") or "Best"),
+                height=int(entry.get("quality_height") or 0),
+                format_spec=str(entry.get("format_spec") or "best"),
+                size_bytes=entry.get("total_bytes"),
+                fps=None,
+                note=str(entry.get("quality_label") or ""),
+            )
+            fake_info = {
+                "title": entry.get("title") or os.path.splitext(str(entry.get("filename") or "media"))[0],
+                "webpage_url": url,
+                "ext": os.path.splitext(str(entry.get("filename") or ".mp4"))[1].lstrip(".") or "mp4",
+            }
+            return await _download_ytdlp_entry(
+                url,
+                fake_info,
+                mode,
+                q_obj,
+                resumed_opts,
+                reporter,
+                resume_entry=entry,
+            )
+
+        if kind == "telegram":
+            link = parse_link(url)
+            if client is not None:
+                return await download_once(client, link, resumed_opts, reporter, resume_entry=entry)
+            reporter.say("[*] Connecting to Telegram to resume {0}…".format(entry.get("filename") or "item"), "dim")
+            creds = load_credentials(argparse.Namespace(api_id=None, api_hash=None, phone=None))
+            tg_client = await open_client(creds)
+            try:
+                return await download_once(tg_client, link, resumed_opts, reporter, resume_entry=entry)
+            finally:
+                await tg_client.disconnect()
+                harden_session_permissions()
+
+        return await web_download_once(url, resumed_opts, reporter)
+    except TMediaError as exc:
+        reporter.say("[!] Error: {0}".format(exc), "bold red")
+        return "failed"
+    except KeyboardInterrupt:
+        reporter.say("[i] Interrupted — progress preserved in Incomplete Downloads.", "yellow")
+        return "failed"
+    except Exception as exc:
+        reporter.say("[!] Error: {0}".format(humanize_error(exc)), "bold red")
+        return "failed"
+
+
+async def resume_all_incomplete(opts: Options, client=None) -> dict:
+    items = load_incomplete_items()
+    totals = {"downloaded": 0, "skipped": 0, "failed": 0}
+    if not items:
+        console.print(Text("[+] No incomplete downloads found.", style="green"))
+        return totals
+    with Reporter(console, opts.workers) as reporter:
+        reporter.start_overall(len(items))
+        for item in items:
+            reporter.say("[*] Resuming: {0}".format(item.get("filename") or item.get("title") or item.get("source_url")), "cyan")
+            totals[await resume_incomplete_entry(item, opts, reporter, client=client)] += 1
+            reporter.advance_overall()
+    remaining = load_incomplete_items()
+    if not remaining:
+        console.print(Text("[+] All incomplete downloads completed — list cleared.", style="bold green"))
+    else:
+        console.print(Text("[i] {0} incomplete item(s) still remaining.".format(len(remaining)), style="yellow"))
+    return totals
+
+
+async def incomplete_menu_loop(opts: Options, client=None) -> None:
+    while True:
+        items = load_incomplete_items()
+        if not items:
+            console.print(Text("[+] No incomplete downloads left — list is clean.", style="bold green"))
+            return
+        console.print(render_incomplete_panel(items))
+        actions = Text()
+        actions.append("  [1..{0}] ".format(len(items)), style="bold cyan")
+        actions.append("Resume specific item by number\n", style="white")
+        actions.append("  [A]     ", style="bold cyan")
+        actions.append("Resume ALL incomplete downloads\n", style="white")
+        actions.append("  [D]     ", style="bold cyan")
+        actions.append("Delete one entry & its partial files\n", style="white")
+        actions.append("  [C]     ", style="bold cyan")
+        actions.append("Clear ALL incomplete entries & partial files\n", style="white")
+        actions.append("  [0]     ", style="dim cyan")
+        actions.append("Back\n", style="dim")
+        console.print(Panel(actions, title="Incomplete Actions", border_style="yellow", title_align="left"))
+
+        valid = ["0", "a", "A", "d", "D", "c", "C"] + [str(i) for i in range(1, len(items) + 1)]
+        pick = Prompt.ask("[bold]Choose action[/]", choices=valid, default="A" if len(items) > 1 else "1").upper()
+        if pick == "0":
+            return
+        if pick == "A":
+            await resume_all_incomplete(opts, client=client)
+        elif pick == "C":
+            if Confirm.ask("[bold red]Remove all incomplete entries and delete partial .part files?[/]", default=False):
+                removed = _clear_all_incomplete()
+                console.print(Text("[+] Cleared {0} incomplete item(s).".format(removed), style="yellow"))
+        elif pick == "D":
+            d_choices = ["0"] + [str(i) for i in range(1, len(items) + 1)]
+            d_pick = Prompt.ask("[bold]Item number to delete (or 0 to cancel)[/]", choices=d_choices, default="0")
+            if d_pick != "0":
+                victim = items[int(d_pick) - 1]
+                _remove_incomplete(victim["id"], cleanup_files=True)
+                console.print(Text("[+] Removed '{0}' and cleaned partial files.".format(victim.get("filename") or victim["id"]), style="yellow"))
+        elif pick.isdigit():
+            target = items[int(pick) - 1]
+            with Reporter(console, opts.workers) as reporter:
+                await resume_incomplete_entry(target, opts, reporter, client=client)
+
+
 async def web_menu_loop(opts: Options) -> None:
     while True:
+        inc_items = load_incomplete_items()
+        if inc_items:
+            console.print(render_incomplete_panel(inc_items))
+
         menu = Text()
         menu.append("  [1] ", style="bold cyan")
         menu.append("Download Any Website / Video / Audio / PDF / File URL\n", style="white")
         menu.append("  [2] ", style="bold cyan")
         menu.append("Download Web URLs from a Text File (Batch)\n", style="white")
+        valid_choices = ["0", "1", "2"]
+        if inc_items:
+            menu.append("  [3] ", style="bold yellow")
+            menu.append("Incomplete Downloads ({0}) — Resume or Clean Up\n".format(len(inc_items)), style="yellow")
+            valid_choices.append("3")
         menu.append("  [0] ", style="dim cyan")
         menu.append("Exit\n", style="dim")
         console.print(Panel(menu, title="Universal Web Downloader", border_style="cyan", title_align="left"))
-        choice = Prompt.ask("[bold]Select an option[/]", choices=["0", "1", "2"], default="1")
+        choice = Prompt.ask("[bold]Select an option[/]", choices=valid_choices, default="1")
         if choice == "0":
             console.print(Text("[+] Bye!", style="bold cyan"))
             return
         try:
             if choice == "1":
                 await web_direct_mode(opts)
-            else:
+            elif choice == "2":
                 await web_batch_mode(opts)
+            elif choice == "3":
+                await incomplete_menu_loop(opts)
         except KeyboardInterrupt:
             console.print(Text("[i] Returning to the menu.", style="yellow"))
 
 
 async def menu_loop(client, opts: Options) -> None:
     while True:
+        inc_items = load_incomplete_items()
+        if inc_items:
+            console.print(render_incomplete_panel(inc_items))
+
         menu = Text()
         menu.append("  [1] ", style="bold cyan")
         menu.append("Download Media via Direct Link (Telegram)\n", style="white")
@@ -3448,11 +4251,16 @@ async def menu_loop(client, opts: Options) -> None:
         menu.append("Download Text Only (Formatted .md File)\n", style="white")
         menu.append("  [4] ", style="bold cyan")
         menu.append("Download from Any Website / URL (Video, Audio, PDF, File)\n", style="white")
+        valid_choices = ["0", "1", "2", "3", "4"]
+        if inc_items:
+            menu.append("  [5] ", style="bold yellow")
+            menu.append("Incomplete Downloads ({0}) — Resume or Clean Up\n".format(len(inc_items)), style="yellow")
+            valid_choices.append("5")
         menu.append("  [0] ", style="dim cyan")
         menu.append("Exit\n", style="dim")
         console.print(Panel(menu, title="Main Menu", border_style="cyan", title_align="left"))
 
-        choice = Prompt.ask("[bold]Select an option[/]", choices=["0", "1", "2", "3", "4"], default="1")
+        choice = Prompt.ask("[bold]Select an option[/]", choices=valid_choices, default="1")
         if choice == "0":
             console.print(Text("[+] Bye!", style="bold cyan"))
             return
@@ -3463,8 +4271,10 @@ async def menu_loop(client, opts: Options) -> None:
                 await batch_mode(client, opts)
             elif choice == "3":
                 await text_only_mode(client, opts)
-            else:
+            elif choice == "4":
                 await web_direct_mode(opts)
+            elif choice == "5":
+                await incomplete_menu_loop(opts, client=client)
         except KeyboardInterrupt:
             console.print(Text("[i] Returning to the main menu.", style="yellow"))
 
@@ -3507,6 +4317,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--text-format", choices=("md", "txt", "plain"), default="md", help="output format for text downloads: md (default formatted Markdown), txt, or plain raw text")
     web_grp = parser.add_argument_group("universal web / video / file downloader (v1.5)")
     web_grp.add_argument("--web", action="store_true", help="open/force Web Downloader mode (skips Telegram login)")
+    web_grp.add_argument("--incomplete", action="store_true", help="view interrupted/incomplete downloads & resume menu")
+    web_grp.add_argument("--resume", action="store_true", help="automatically resume all incomplete downloads from where they stopped")
     media_pick = web_grp.add_mutually_exclusive_group()
     media_pick.add_argument("--mp4", action="store_true", help="download web video as MP4 without asking MP4 vs MP3")
     media_pick.add_argument("--mp3", action="store_true", help="extract/download audio as MP3 without asking")
@@ -3576,6 +4388,13 @@ async def run(args) -> int:
     opts = build_options(args)
     if not args.no_banner:
         print_banner()
+
+    if getattr(args, "resume", False):
+        await resume_all_incomplete(opts)
+        return 0
+    if getattr(args, "incomplete", False):
+        await incomplete_menu_loop(opts)
+        return 0
 
     # Non-Telegram URLs and --web never wait for Telegram login or MTProto!
     if (

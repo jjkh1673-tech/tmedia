@@ -29,6 +29,7 @@ tmedia_android.py -- Chaquopy Python 3.11 engine for the tmedia Android app.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import http.cookiejar
 import json
 import math
@@ -39,6 +40,7 @@ import re
 import shutil
 import sqlite3
 import tarfile
+import threading
 import time
 import unicodedata
 import uuid
@@ -61,8 +63,179 @@ HOME_DIR = Path(os.environ.get("HOME") or os.path.expanduser("~"))
 CONFIG_DIR = HOME_DIR / ".config" / "tmedia"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 SESSION_FILE = CONFIG_DIR / "session.session"
+INCOMPLETE_FILE = CONFIG_DIR / "incomplete.json"
 STAGING_DIR = HOME_DIR / "staging"
 PROFILE_MEMBERS = ("config.json", "session.session")
+_INCOMPLETE_LOCK = threading.Lock()
+
+
+def _now_local_str() -> str:
+    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _encode_chunk_ranges(chunk_indices) -> list:
+    nums = sorted(set(int(x) for x in chunk_indices))
+    if not nums:
+        return []
+    ranges = [[nums[0], nums[0]]]
+    for n in nums[1:]:
+        if n == ranges[-1][1] + 1:
+            ranges[-1][1] = n
+        else:
+            ranges.append([n, n])
+    return ranges
+
+
+def _decode_chunk_ranges(ranges) -> set:
+    out = set()
+    for item in ranges or []:
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            a, b = int(item[0]), int(item[1])
+            if 0 <= a <= b and (b - a) <= 2_000_000:
+                out.update(range(a, b + 1))
+        elif isinstance(item, int):
+            out.add(item)
+    return out
+
+
+def _incomplete_job_id(kind: str, raw_url: str, media_mode: str, quality_height: int, format_id: str, album_msg_id: int) -> str:
+    raw = "{0}|{1}|{2}|{3}|{4}|{5}".format(kind, raw_url, media_mode, quality_height, format_id, album_msg_id).encode("utf-8", errors="replace")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _dir_bytes(path_str: str) -> int:
+    if not path_str:
+        return 0
+    d = Path(path_str)
+    if not d.is_dir():
+        return 0
+    total = 0
+    try:
+        for child in d.iterdir():
+            if child.is_file():
+                try:
+                    total += child.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _refresh_incomplete_record(rec: dict) -> dict:
+    item = dict(rec)
+    dl = int(item.get("downloaded_bytes") or 0)
+    tot = item.get("total_bytes")
+    try:
+        tot_int = int(tot) if (tot is not None and int(tot) > 0) else None
+    except (TypeError, ValueError):
+        tot_int = None
+
+    if not item.get("sparse"):
+        jb = _dir_bytes(item.get("job_dir") or "")
+        if jb > dl:
+            dl = jb
+    if tot_int and dl > tot_int:
+        dl = tot_int
+    rem = max(0, tot_int - dl) if tot_int else None
+    item["downloaded_bytes"] = dl
+    item["total_bytes"] = tot_int
+    item["remaining_bytes"] = rem
+    return item
+
+
+def _save_incomplete_unlocked(items: list) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_DIR / (".incomplete-" + uuid.uuid4().hex + ".json")
+    payload = json.dumps({"version": 1, "items": items}, ensure_ascii=False, indent=2).encode("utf-8")
+    fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(str(tmp), str(INCOMPLETE_FILE))
+
+
+def _load_incomplete_raw() -> list:
+    with _INCOMPLETE_LOCK:
+        if not INCOMPLETE_FILE.is_file():
+            return []
+        try:
+            data = json.loads(INCOMPLETE_FILE.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            return []
+        raw_items = data.get("items") if isinstance(data, dict) else []
+        if not isinstance(raw_items, list):
+            return []
+        out = [_refresh_incomplete_record(e) for e in raw_items if isinstance(e, dict) and e.get("id") and e.get("source_url")]
+        out.sort(key=lambda x: str(x.get("updated_at") or x.get("started_at") or ""), reverse=True)
+        return out
+
+
+def _get_incomplete_entry(job_id: str) -> Optional[dict]:
+    for item in _load_incomplete_raw():
+        if item.get("id") == job_id:
+            return item
+    return None
+
+
+def _upsert_incomplete(record: dict) -> None:
+    with _INCOMPLETE_LOCK:
+        existing = []
+        if INCOMPLETE_FILE.is_file():
+            try:
+                data = json.loads(INCOMPLETE_FILE.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(data, dict) and isinstance(data.get("items"), list):
+                    existing = [e for e in data["items"] if isinstance(e, dict) and e.get("id")]
+            except (OSError, ValueError):
+                existing = []
+        rid = record["id"]
+        prev = next((e for e in existing if e.get("id") == rid), None)
+        merged = dict(prev or {})
+        merged.update(record)
+        if prev and prev.get("started_at"):
+            merged["started_at"] = prev["started_at"]
+        cleaned = _refresh_incomplete_record(merged)
+        kept = [e for e in existing if e.get("id") != rid]
+        kept.insert(0, cleaned)
+        _save_incomplete_unlocked(kept)
+
+
+def list_incomplete() -> str:
+    return json.dumps({"ok": True, "items": _load_incomplete_raw()})
+
+
+def remove_incomplete(job_id: str, delete_files: bool = True) -> str:
+    if not job_id:
+        return json.dumps({"ok": True})
+    removed = None
+    with _INCOMPLETE_LOCK:
+        if INCOMPLETE_FILE.is_file():
+            try:
+                data = json.loads(INCOMPLETE_FILE.read_text(encoding="utf-8", errors="replace"))
+                existing = data.get("items") if isinstance(data, dict) else []
+                kept = []
+                for e in (existing or []):
+                    if isinstance(e, dict) and e.get("id") == job_id:
+                        removed = e
+                    elif isinstance(e, dict):
+                        kept.append(e)
+                _save_incomplete_unlocked(kept)
+            except (OSError, ValueError):
+                pass
+    if delete_files:
+        jd = (removed or {}).get("job_dir") or str(STAGING_DIR / job_id)
+        if jd:
+            shutil.rmtree(jd, ignore_errors=True)
+    return json.dumps({"ok": True})
+
+
+def clear_all_incomplete() -> str:
+    items = _load_incomplete_raw()
+    for it in items:
+        remove_incomplete(str(it.get("id") or ""), delete_files=True)
+    return json.dumps({"ok": True, "cleared": len(items)})
 
 TELEGRAM_HOSTS = {
     "t.me",
@@ -858,7 +1031,17 @@ def _inspect_media(message, link: dict) -> Optional[dict]:
     }
 
 
-async def _parallel_download(client: TelegramClient, document, tmp: Path, size: int, workers: int, emit_cb, cancel_cb) -> bool:
+async def _parallel_download(
+    client: TelegramClient,
+    document,
+    tmp: Path,
+    size: int,
+    workers: int,
+    emit_cb,
+    cancel_cb,
+    completed_chunks: Optional[set] = None,
+    on_chunk_cb=None,
+) -> bool:
     if size <= 0 or not isinstance(document, types.Document):
         return False
 
@@ -869,15 +1052,25 @@ async def _parallel_download(client: TelegramClient, document, tmp: Path, size: 
         thumb_size="",
     )
     chunk = CHUNK_SIZE
-    n_workers = max(1, min(max(1, workers), math.ceil(size / chunk)))
+    total_chunks = math.ceil(size / chunk)
+    n_workers = max(1, min(max(1, workers), total_chunks))
     stride = n_workers * chunk
-    completed = 0
+    can_resume = bool(completed_chunks) and tmp.exists() and tmp.stat().st_size == size
+    done_set = {int(c) for c in (completed_chunks or set()) if 0 <= int(c) < total_chunks} if can_resume else set()
+    completed = sum(min(chunk, size - c * chunk) for c in done_set)
     fd = -1
     t0 = time.monotonic()
+    if completed > 0:
+        emit_cb("Resuming ({0}x)".format(n_workers), completed, size, 0.0)
 
     async def worker(index: int) -> None:
         nonlocal completed
-        offset = index * chunk
+        k = index
+        while k < total_chunks and k in done_set:
+            k += n_workers
+        if k >= total_chunks:
+            return
+        offset = k * chunk
         parts = math.ceil((size - offset) / stride)
         stream = client.iter_download(
             location,
@@ -899,17 +1092,25 @@ async def _parallel_download(client: TelegramClient, document, tmp: Path, size: 
                     data = data[: size - position]
                 if not data:
                     break
-                os.pwrite(fd, data, position)
+                c_idx = position // chunk
+                if c_idx not in done_set:
+                    os.pwrite(fd, data, position)
+                    done_set.add(c_idx)
+                    completed += len(data)
+                    dt = max(0.05, time.monotonic() - t0)
+                    emit_cb("Downloading ({0}x)".format(n_workers), completed, size, completed / dt)
+                    if on_chunk_cb is not None:
+                        on_chunk_cb(completed, done_set)
                 position += stride
-                completed += len(data)
-                dt = max(0.05, time.monotonic() - t0)
-                emit_cb("Downloading ({0}x)".format(n_workers), completed, size, completed / dt)
         finally:
             await stream.close()
 
     try:
-        fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        os.ftruncate(fd, size)
+        if can_resume:
+            fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY, 0o600)
+        else:
+            fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            os.ftruncate(fd, size)
         tasks = [asyncio.create_task(worker(i)) for i in range(n_workers)]
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
         for pending_task in pending:
@@ -1660,6 +1861,93 @@ def inspect_url(raw_url: str, mode_hint: str = "auto") -> str:
         return json.dumps({"ok": False, "error": humanize_error(exc)})
 
 
+def _fmt_bytes(num: Optional[int]) -> str:
+    if num is None or num < 0:
+        return "unknown size"
+    val = float(num)
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return "{0} B".format(int(val)) if unit == "B" else "{0:.1f} {1}".format(val, unit)
+        val /= 1024.0
+    return "{0:.1f} TB".format(val)
+
+
+def _http_stream_resume(
+    final_url: str,
+    dest_path: Path,
+    known_total: Optional[int],
+    emit_cb,
+    cancel_cb,
+    flush_cb,
+) -> tuple:
+    """Download HTTP(S) URL with Range byte-resume and periodic progress persistence."""
+    resume_from = dest_path.stat().st_size if dest_path.is_file() else 0
+    if known_total and known_total > 0 and resume_from == known_total:
+        emit_cb("Resumed", resume_from, known_total, 0.0)
+        return resume_from, known_total
+
+    opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    headers = {"User-Agent": _WEB_USER_AGENT, "Accept": "*/*", "Connection": "close"}
+    if resume_from > 0:
+        headers["Range"] = "bytes={0}-".format(resume_from)
+    req = Request(final_url, headers=headers, method="GET")
+    try:
+        resp = opener.open(req, timeout=30)
+    except HTTPError as http_exc:
+        if http_exc.code == 416 and resume_from > 0:
+            cr = http_exc.headers.get("Content-Range") or ""
+            if "/" in cr and cr.rsplit("/", 1)[1].strip().isdigit() and int(cr.rsplit("/", 1)[1].strip()) == resume_from:
+                return resume_from, resume_from
+            resume_from = 0
+            resp = opener.open(Request(final_url, headers={"User-Agent": _WEB_USER_AGENT}, method="GET"), timeout=30)
+        else:
+            raise
+
+    t0 = time.monotonic()
+    with resp:
+        status = getattr(resp, "status", 200)
+        cr = resp.headers.get("Content-Range") or ""
+        cl = resp.headers.get("Content-Length")
+        cl_int = int(cl) if (cl and cl.strip().isdigit()) else None
+        if resume_from > 0 and status == 206:
+            received = resume_from
+            if "/" in cr and cr.rsplit("/", 1)[1].strip().isdigit():
+                tot = int(cr.rsplit("/", 1)[1].strip())
+            elif cl_int is not None:
+                tot = resume_from + cl_int
+            else:
+                tot = int(known_total or 0)
+            mode = "ab"
+        else:
+            received = 0
+            tot = cl_int if cl_int is not None else int(known_total or 0)
+            mode = "wb"
+
+        flush_cb(received, tot or None, force=True)
+        with open(dest_path, mode) as fh:
+            while True:
+                if cancel_cb():
+                    raise TMediaError("Download cancelled.")
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                received += len(chunk)
+                emit_cb("Downloading", received, tot, (received - (resume_from if status == 206 else 0)) / max(0.05, time.monotonic() - t0))
+                flush_cb(received, tot or None, force=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+    if received == 0:
+        raise TMediaError("Server returned an empty file.")
+    if tot and tot > 0 and received != tot:
+        raise TMediaError(
+            "Incomplete download ({0} of {1}). Saved in Incomplete Downloads for resume.".format(
+                _fmt_bytes(received), _fmt_bytes(tot)
+            )
+        )
+    return received, tot
+
+
 def execute_download(
     raw_url: str,
     kind: str,
@@ -1671,14 +1959,17 @@ def execute_download(
     cancel_flag=None,
     workers: int = 4,
     album_msg_id: int = 0,
+    title_hint: str = "",
 ) -> str:
     """
-    Download into STAGING_DIR and return JSON describing the produced file(s) and
-    optional FFmpegKit action (`none`, `mux_mp4`, `to_mp3`, `scale_mp4`).
+    Download into persistent STAGING_DIR/<job_id> with byte/chunk resume across
+    errors, cancellations or power loss, and return JSON describing the file(s).
     """
     ensure_dirs()
-    job_dir = STAGING_DIR / uuid.uuid4().hex
+    job_id = _incomplete_job_id(kind, raw_url, media_mode, quality_height, format_id, album_msg_id)
+    job_dir = STAGING_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
+    prev_rec = _get_incomplete_entry(job_id)
 
     def emit(phase: str, done: int, total: int, speed: float):
         if progress_cb is not None:
@@ -1693,6 +1984,63 @@ def execute_download(
         except Exception:
             return False
 
+    state_track = {
+        "title": title_hint or (prev_rec or {}).get("title") or raw_url,
+        "downloaded": int((prev_rec or {}).get("downloaded_bytes") or 0),
+        "total": (prev_rec or {}).get("total_bytes"),
+        "sparse": bool((prev_rec or {}).get("sparse")),
+        "chunks": _decode_chunk_ranges((prev_rec or {}).get("completed_chunks")) if (prev_rec or {}).get("sparse") else set(),
+        "last_flush": 0.0,
+    }
+
+    def persist_state(
+        done_b: Optional[int] = None,
+        tot_b: Optional[int] = None,
+        reason: str = "Interrupted / stopped mid-download",
+        title_override: Optional[str] = None,
+        force: bool = False,
+        chunk_set: Optional[set] = None,
+        sparse_flag: Optional[bool] = None,
+    ) -> None:
+        now_m = time.monotonic()
+        if not force and (now_m - state_track["last_flush"] < 1.0):
+            return
+        state_track["last_flush"] = now_m
+        if title_override:
+            state_track["title"] = title_override
+        if done_b is not None:
+            state_track["downloaded"] = int(done_b)
+        if tot_b is not None and int(tot_b) > 0:
+            state_track["total"] = int(tot_b)
+        if sparse_flag is not None:
+            state_track["sparse"] = bool(sparse_flag)
+        if chunk_set is not None:
+            state_track["chunks"] = set(chunk_set)
+            state_track["sparse"] = True
+
+        rec = {
+            "id": job_id,
+            "source_url": raw_url,
+            "kind": kind,
+            "media_mode": media_mode,
+            "quality_height": int(quality_height),
+            "format_id": format_id,
+            "text_format": text_format,
+            "album_msg_id": int(album_msg_id),
+            "title": str(state_track["title"]),
+            "job_dir": str(job_dir),
+            "sparse": state_track["sparse"],
+            "completed_chunks": _encode_chunk_ranges(state_track["chunks"]),
+            "downloaded_bytes": state_track["downloaded"],
+            "total_bytes": state_track["total"],
+            "started_at": (prev_rec or {}).get("started_at") or _now_local_str(),
+            "updated_at": _now_local_str(),
+            "reason": reason,
+        }
+        _upsert_incomplete(rec)
+
+    persist_state(force=True)
+
     try:
         if kind in {"telegram_media", "telegram_text"}:
             link = parse_link(raw_url)
@@ -1702,7 +2050,7 @@ def execute_download(
                 link["comment_id"] = None
             creds = _load_creds_dict()
             if not creds or not _is_valid_session():
-                return json.dumps({"ok": False, "error": "Telegram account not connected."})
+                raise TMediaError("Telegram account not connected.")
 
             async def _tg_dl():
                 client = TelegramClient(str(SESSION_FILE), creds["api_id"], creds["api_hash"])
@@ -1727,40 +2075,88 @@ def execute_download(
                         _apply_metadata(out_p, getattr(msg, "date", None))
                         sz = out_p.stat().st_size
                         emit("Done", sz, sz, 0.0)
-                        return {"ok": True, "file_path": str(out_p), "filename": fname, "mime_type": "text/markdown" if fname.endswith(".md") else "text/plain", "ffmpeg_action": "none"}
+                        persist_state(done_b=sz, tot_b=sz, title_override=fname, reason="Ready to save", force=True)
+                        return {"ok": True, "job_id": job_id, "file_path": str(out_p), "filename": fname, "mime_type": "text/markdown" if fname.endswith(".md") else "text/plain", "ffmpeg_action": "none"}
 
                     info = _inspect_media(msg, link)
                     if info is None:
                         raise TMediaError(_describe_non_downloadable(msg, link["message_id"]))
                     out_p = job_dir / info["name"]
+                    tot_sz = info.get("size")
+                    persist_state(tot_b=tot_sz, title_override=info["name"], force=True)
+
                     used_parallel = False
-                    if workers > 1 and info.get("document") is not None and (info.get("size") or 0) > CHUNK_SIZE:
+                    if workers > 1 and info.get("document") is not None and (tot_sz or 0) > CHUNK_SIZE:
+                        def on_chunk_prog(done_b, c_set):
+                            persist_state(done_b=done_b, tot_b=tot_sz, chunk_set=c_set, sparse_flag=True)
+
                         used_parallel = await _parallel_download(
                             client,
                             info["document"],
                             out_p,
-                            int(info["size"]),
+                            int(tot_sz),
                             workers,
                             emit,
                             cancelled,
+                            completed_chunks=state_track["chunks"] if state_track["chunks"] else None,
+                            on_chunk_cb=on_chunk_prog,
                         )
-                        if not used_parallel:
-                            out_p.unlink(missing_ok=True)
+
                     if not used_parallel:
-                        t0 = time.monotonic()
+                        seq_p = (job_dir / ("seq_" + info["name"])) if (state_track["chunks"] and out_p.exists()) else out_p
+                        seq_existing = seq_p.stat().st_size if seq_p.is_file() else 0
+                        if (
+                            not (prev_rec and prev_rec.get("sparse"))
+                            and isinstance(info.get("document"), types.Document)
+                            and tot_sz
+                            and 0 < seq_existing < int(tot_sz)
+                            and info.get("target") is None
+                        ):
+                            doc = info["document"]
+                            loc = types.InputDocumentFileLocation(
+                                id=doc.id, access_hash=doc.access_hash, file_reference=doc.file_reference, thumb_size=""
+                            )
+                            rec_b = seq_existing
+                            t0 = time.monotonic()
+                            emit("Resuming", rec_b, int(tot_sz), 0.0)
+                            stream = client.iter_download(loc, offset=seq_existing, request_size=CHUNK_SIZE, file_size=int(tot_sz), dc_id=getattr(doc, "dc_id", None))
+                            with open(seq_p, "ab") as fh:
+                                async for piece in stream:
+                                    if cancelled():
+                                        raise TMediaError("Download cancelled.")
+                                    data = bytes(piece)
+                                    if rec_b + len(data) > int(tot_sz):
+                                        data = data[: int(tot_sz) - rec_b]
+                                    if not data:
+                                        break
+                                    fh.write(data)
+                                    rec_b += len(data)
+                                    emit("Downloading", rec_b, int(tot_sz), (rec_b - seq_existing) / max(0.05, time.monotonic() - t0))
+                                    persist_state(done_b=rec_b, tot_b=int(tot_sz), sparse_flag=False)
+                                fh.flush()
+                                os.fsync(fh.fileno())
+                            await stream.close()
+                            out_p = seq_p
+                        else:
+                            t0 = time.monotonic()
 
-                        def cb(rec, tot):
-                            if cancelled():
-                                raise TMediaError("Download cancelled.")
-                            dt = max(0.05, time.monotonic() - t0)
-                            emit("Downloading", rec, tot, rec / dt)
+                            def cb(rec, tot):
+                                if cancelled():
+                                    raise TMediaError("Download cancelled.")
+                                dt = max(0.05, time.monotonic() - t0)
+                                emit("Downloading", rec, tot, rec / dt)
+                                persist_state(done_b=rec, tot_b=tot, sparse_flag=False)
 
-                        target = info.get("target") if info.get("target") is not None else msg
-                        await client.download_media(target, file=str(out_p), progress_callback=cb)
+                            target = info.get("target") if info.get("target") is not None else msg
+                            await client.download_media(target, file=str(seq_p), progress_callback=cb)
+                            out_p = seq_p
+
                     if not out_p.exists() or out_p.stat().st_size == 0:
                         raise TMediaError("Downloaded file is empty.")
                     _apply_metadata(out_p, info.get("date"))
-                    return {"ok": True, "file_path": str(out_p), "filename": info["name"], "mime_type": info["mime"], "ffmpeg_action": "none"}
+                    sz_done = out_p.stat().st_size
+                    persist_state(done_b=sz_done, tot_b=sz_done, reason="Ready to save", force=True, sparse_flag=False)
+                    return {"ok": True, "job_id": job_id, "file_path": str(out_p), "filename": info["name"], "mime_type": info["mime"], "ffmpeg_action": "none"}
                 finally:
                     await client.disconnect()
 
@@ -1772,26 +2168,21 @@ def execute_download(
             p = probe or {"final_url": url, "content_type": "application/octet-stream", "content_length": None, "disposition_name": None}
             fname = _derive_http_filename(p)
             out_p = job_dir / fname
-            opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
-            t0 = time.monotonic()
-            received = 0
-            with opener.open(Request(p["final_url"], headers={"User-Agent": _WEB_USER_AGENT}), timeout=30) as resp:
-                cl = resp.headers.get("Content-Length")
-                tot = int(cl) if (cl and cl.strip().isdigit()) else (p.get("content_length") or 0)
-                with open(out_p, "wb") as fh:
-                    while True:
-                        if cancelled():
-                            raise TMediaError("Download cancelled.")
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        fh.write(chunk)
-                        received += len(chunk)
-                        emit("Downloading", received, tot, received / max(0.05, time.monotonic() - t0))
+            persist_state(tot_b=p.get("content_length"), title_override=fname, force=True, sparse_flag=False)
+            rec_b, tot_b = _http_stream_resume(
+                p["final_url"],
+                out_p,
+                p.get("content_length"),
+                emit,
+                cancelled,
+                lambda d, t, force=False: persist_state(done_b=d, tot_b=t, force=force, sparse_flag=False),
+            )
             want_mp3 = (media_mode == "mp3" and not fname.lower().endswith(".mp3"))
             target_name = (os.path.splitext(fname)[0] + ".mp3") if want_mp3 else fname
+            persist_state(done_b=rec_b, tot_b=tot_b or rec_b, reason="Ready to save", force=True)
             return json.dumps({
                 "ok": True,
+                "job_id": job_id,
                 "file_path": str(out_p),
                 "filename": target_name,
                 "mime_type": "audio/mpeg" if want_mp3 else (p.get("content_type") or "application/octet-stream"),
@@ -1801,27 +2192,21 @@ def execute_download(
         if probe and _is_video_probe(probe, url) and _url_ext(probe["final_url"], probe.get("disposition_name")) in _VIDEO_EXTS and (format_id in {"", "best"} or format_id.startswith("scale:")):
             fname = _derive_http_filename(probe, forced_ext=".mp3" if media_mode == "mp3" else ".mp4")
             raw_p = job_dir / ("raw_" + fname)
-            opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
-            t0 = time.monotonic()
-            received = 0
-            with opener.open(Request(probe["final_url"], headers={"User-Agent": _WEB_USER_AGENT}), timeout=30) as resp:
-                cl = resp.headers.get("Content-Length")
-                tot = int(cl) if (cl and cl.strip().isdigit()) else (probe.get("content_length") or 0)
-                with open(raw_p, "wb") as fh:
-                    while True:
-                        if cancelled():
-                            raise TMediaError("Download cancelled.")
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        fh.write(chunk)
-                        received += len(chunk)
-                        emit("Downloading", received, tot, received / max(0.05, time.monotonic() - t0))
+            persist_state(tot_b=probe.get("content_length"), title_override=fname, force=True, sparse_flag=False)
+            rec_b, tot_b = _http_stream_resume(
+                probe["final_url"],
+                raw_p,
+                probe.get("content_length"),
+                emit,
+                cancelled,
+                lambda d, t, force=False: persist_state(done_b=d, tot_b=t, force=force, sparse_flag=False),
+            )
+            persist_state(done_b=rec_b, tot_b=tot_b or rec_b, reason="Ready to save", force=True)
             if media_mode == "mp3":
-                return json.dumps({"ok": True, "file_path": str(raw_p), "filename": fname, "mime_type": "audio/mpeg", "ffmpeg_action": "to_mp3"})
+                return json.dumps({"ok": True, "job_id": job_id, "file_path": str(raw_p), "filename": fname, "mime_type": "audio/mpeg", "ffmpeg_action": "to_mp3"})
             if format_id.startswith("scale:"):
-                return json.dumps({"ok": True, "file_path": str(raw_p), "filename": fname, "mime_type": "video/mp4", "ffmpeg_action": "scale_mp4", "scale_height": int(format_id.split(":")[1])})
-            return json.dumps({"ok": True, "file_path": str(raw_p), "filename": fname, "mime_type": "video/mp4", "ffmpeg_action": "none"})
+                return json.dumps({"ok": True, "job_id": job_id, "file_path": str(raw_p), "filename": fname, "mime_type": "video/mp4", "ffmpeg_action": "scale_mp4", "scale_height": int(format_id.split(":")[1])})
+            return json.dumps({"ok": True, "job_id": job_id, "file_path": str(raw_p), "filename": fname, "mime_type": "video/mp4", "ffmpeg_action": "none"})
 
         import yt_dlp
         with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True, "logger": _SilentLogger(), "http_headers": {"User-Agent": _WEB_USER_AGENT}}) as ydl:
@@ -1832,6 +2217,7 @@ def execute_download(
                 info = entries[0]
         title = safe_filename(str(info.get("title") or info.get("id") or "video"))
         stem = os.path.splitext(title)[0]
+        persist_state(title_override=title, force=True, sparse_flag=False)
 
         def hook_factory(phase_lbl: str):
             t0 = time.monotonic()
@@ -1842,12 +2228,14 @@ def execute_download(
                     dl = int(d.get("downloaded_bytes") or 0)
                     tot = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
                     emit(phase_lbl, dl, tot, dl / max(0.05, time.monotonic() - t0))
+                    persist_state(done_b=max(dl, _dir_bytes(str(job_dir))), tot_b=tot or None, sparse_flag=False)
             return _h
 
         if media_mode == "mp3":
             out_tmpl = str(job_dir / "audio_src.%(ext)s")
             with yt_dlp.YoutubeDL({
                 "quiet": True, "no_warnings": True, "noplaylist": True,
+                "continuedl": True,
                 "logger": _SilentLogger(),
                 "format": "bestaudio/best",
                 "outtmpl": out_tmpl,
@@ -1855,9 +2243,12 @@ def execute_download(
                 "http_headers": {"User-Agent": _WEB_USER_AGENT},
             }) as ydl:
                 ydl.download([info.get("webpage_url") or url])
-            produced = max(job_dir.iterdir(), key=lambda p: p.stat().st_size)
+            produced = max((p for p in job_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))), key=lambda p: p.stat().st_size)
+            sz_done = produced.stat().st_size
+            persist_state(done_b=sz_done, tot_b=sz_done, reason="Converting to MP3", force=True)
             return json.dumps({
                 "ok": True,
+                "job_id": job_id,
                 "file_path": str(produced),
                 "filename": safe_filename(stem + ".mp3"),
                 "mime_type": "audio/mpeg",
@@ -1872,6 +2263,9 @@ def execute_download(
         elif quals:
             chosen = quals[0]
 
+        if chosen and chosen.get("size_bytes"):
+            persist_state(tot_b=chosen.get("size_bytes"), force=True)
+
         entry_url = info.get("webpage_url") or url
         if chosen and chosen["progressive"]:
             is_scale = chosen["format_id"].startswith("scale:")
@@ -1882,6 +2276,7 @@ def execute_download(
             )
             with yt_dlp.YoutubeDL({
                 "quiet": True, "no_warnings": True, "noplaylist": True,
+                "continuedl": True,
                 "logger": _SilentLogger(),
                 "format": fmt_spec,
                 "outtmpl": str(job_dir / "video_prog.%(ext)s"),
@@ -1889,10 +2284,13 @@ def execute_download(
                 "http_headers": {"User-Agent": _WEB_USER_AGENT},
             }) as ydl:
                 ydl.download([entry_url])
-            produced = max(job_dir.iterdir(), key=lambda p: p.stat().st_size)
+            produced = max((p for p in job_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))), key=lambda p: p.stat().st_size)
+            sz_done = produced.stat().st_size
+            persist_state(done_b=sz_done, tot_b=sz_done, reason="Ready to save", force=True)
             if is_scale:
                 return json.dumps({
                     "ok": True,
+                    "job_id": job_id,
                     "file_path": str(produced),
                     "filename": safe_filename(stem + ".mp4"),
                     "mime_type": "video/mp4",
@@ -1901,6 +2299,7 @@ def execute_download(
                 })
             return json.dumps({
                 "ok": True,
+                "job_id": job_id,
                 "file_path": str(produced),
                 "filename": safe_filename(stem + (produced.suffix or ".mp4")),
                 "mime_type": "video/mp4",
@@ -1911,6 +2310,7 @@ def execute_download(
         v_fmt = "{0}/bestvideo[height={1}]/bestvideo[height<={1}]/bestvideo".format(chosen["format_id"], h_target) if (chosen and chosen["format_id"]) else "bestvideo"
         with yt_dlp.YoutubeDL({
             "quiet": True, "no_warnings": True, "noplaylist": True,
+            "continuedl": True,
             "logger": _SilentLogger(),
             "format": v_fmt,
             "outtmpl": str(job_dir / "vpart.%(ext)s"),
@@ -1918,10 +2318,11 @@ def execute_download(
             "http_headers": {"User-Agent": _WEB_USER_AGENT},
         }) as ydl:
             ydl.download([entry_url])
-        v_file = next((p for p in job_dir.iterdir() if p.name.startswith("vpart.")), None)
+        v_file = next((p for p in job_dir.iterdir() if p.name.startswith("vpart.") and not p.name.endswith((".part", ".ytdl"))), None)
 
         with yt_dlp.YoutubeDL({
             "quiet": True, "no_warnings": True, "noplaylist": True,
+            "continuedl": True,
             "logger": _SilentLogger(),
             "format": "bestaudio[ext=m4a]/bestaudio",
             "outtmpl": str(job_dir / "apart.%(ext)s"),
@@ -1929,22 +2330,32 @@ def execute_download(
             "http_headers": {"User-Agent": _WEB_USER_AGENT},
         }) as ydl:
             ydl.download([entry_url])
-        a_file = next((p for p in job_dir.iterdir() if p.name.startswith("apart.")), None)
+        a_file = next((p for p in job_dir.iterdir() if p.name.startswith("apart.") and not p.name.endswith((".part", ".ytdl"))), None)
 
         if v_file and a_file:
+            tot_mux = v_file.stat().st_size + a_file.stat().st_size
+            persist_state(done_b=tot_mux, tot_b=tot_mux, reason="Muxing MP4", force=True)
             return json.dumps({
                 "ok": True,
+                "job_id": job_id,
                 "file_path": str(v_file),
                 "audio_path": str(a_file),
                 "filename": safe_filename(stem + ".mp4"),
                 "mime_type": "video/mp4",
                 "ffmpeg_action": "mux_mp4",
             })
-        produced = max(job_dir.iterdir(), key=lambda p: p.stat().st_size)
-        return json.dumps({"ok": True, "file_path": str(produced), "filename": safe_filename(stem + ".mp4"), "mime_type": "video/mp4", "ffmpeg_action": "none"})
-    except Exception as exc:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        return json.dumps({"ok": False, "error": humanize_error(exc)})
+        produced = max((p for p in job_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))), key=lambda p: p.stat().st_size)
+        sz_done = produced.stat().st_size
+        persist_state(done_b=sz_done, tot_b=sz_done, reason="Ready to save", force=True)
+        return json.dumps({"ok": True, "job_id": job_id, "file_path": str(produced), "filename": safe_filename(stem + ".mp4"), "mime_type": "video/mp4", "ffmpeg_action": "none"})
+    except BaseException as exc:
+        err_msg = humanize_error(exc)
+        if not state_track["sparse"]:
+            disk_now = _dir_bytes(str(job_dir))
+            if disk_now > state_track["downloaded"]:
+                state_track["downloaded"] = disk_now
+        persist_state(done_b=state_track["downloaded"], reason=err_msg, force=True)
+        return json.dumps({"ok": False, "job_id": job_id, "error": err_msg})
 
 
 def doctor_info() -> str:

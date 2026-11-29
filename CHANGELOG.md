@@ -25,6 +25,16 @@ All notable changes to tmedia are documented here. Format follows
   `fetch_html_candidates`)**: parses `<video>`, `<audio>`, `<source>`,
   `og:video` / `twitter:player:stream`, `.m3u8` / `.mpd`, inline JSON URLs, and
   `.pdf` / `.zip` links on general websites (including downloader/embed pages).
+- **Crash-safe Incomplete Downloads & Byte-Level Resume (`CLI` + `Android`)**:
+  persists interrupted downloads in `incomplete.json` (mode `0600`) with exact
+  local date/time (`YYYY-MM-DD HH:MM:SS`), downloaded vs. remaining byte counts,
+  interruption reason, and intact `.part`/staging files across network drops,
+  `Ctrl+C`, and sudden PC/device shutdowns. Automatically displays the
+  **Incomplete Downloads** section in `tmedia --web`, Main Menu, and the
+  Android app, supports HTTP `Range` (`206`), `yt-dlp` `continuedl`, and
+  MTProto chunk/offset resume (`--incomplete`, `--resume`, and one-tap Android
+  `Resume` / `Resume All`), and automatically clears each item from the list
+  on completion.
 - Updated `install_tmedia.sh`, `upgrade_tmedia.sh`, `assets/setup_termux.sh`,
   `assets/setup_windows.ps1`, CI, and `--doctor` to include `yt-dlp` and
   report/install optional `ffmpeg`.

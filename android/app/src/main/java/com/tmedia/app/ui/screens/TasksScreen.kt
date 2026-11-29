@@ -44,6 +44,7 @@ import com.tmedia.app.model.TaskState
 import com.tmedia.app.theme.LocalStudioPalette
 import com.tmedia.app.ui.TmediaUiState
 import com.tmedia.app.ui.TmediaViewModel
+import com.tmedia.app.ui.components.IncompleteDownloadsSection
 import com.tmedia.app.ui.components.SectionHeader
 import com.tmedia.app.ui.components.StudioCard
 import com.tmedia.app.ui.components.StudioTag
@@ -80,7 +81,19 @@ fun TasksScreen(
             )
         }
 
-        if (ui.tasks.isEmpty()) {
+        if (ui.incompleteItems.isNotEmpty()) {
+            item {
+                IncompleteDownloadsSection(
+                    items = ui.incompleteItems,
+                    onResume = { vm.resumeIncompleteItem(it) },
+                    onResumeAll = { vm.resumeAllIncomplete() },
+                    onDelete = { vm.deleteIncompleteItem(it) },
+                    onClearAll = { vm.clearAllIncomplete() }
+                )
+            }
+        }
+
+        if (ui.tasks.isEmpty() && ui.incompleteItems.isEmpty()) {
             item {
                 Spacer(Modifier.height(20.dp))
                 StudioCard {

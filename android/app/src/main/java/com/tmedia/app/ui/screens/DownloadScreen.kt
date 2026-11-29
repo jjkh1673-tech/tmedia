@@ -75,6 +75,7 @@ import com.tmedia.app.model.MainTab
 import com.tmedia.app.theme.LocalStudioPalette
 import com.tmedia.app.ui.TmediaUiState
 import com.tmedia.app.ui.TmediaViewModel
+import com.tmedia.app.ui.components.IncompleteDownloadsSection
 import com.tmedia.app.ui.components.SectionHeader
 import com.tmedia.app.ui.components.StatusDotPill
 import com.tmedia.app.ui.components.StudioCard
@@ -302,6 +303,17 @@ fun DownloadScreen(
                     Text("Batch")
                 }
             }
+        }
+
+        if (ui.incompleteItems.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            IncompleteDownloadsSection(
+                items = ui.incompleteItems,
+                onResume = { vm.resumeIncompleteItem(it) },
+                onResumeAll = { vm.resumeAllIncomplete() },
+                onDelete = { vm.deleteIncompleteItem(it) },
+                onClearAll = { vm.clearAllIncomplete() }
+            )
         }
 
         Spacer(Modifier.height(20.dp))
