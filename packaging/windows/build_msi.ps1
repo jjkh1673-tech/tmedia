@@ -24,6 +24,7 @@ $BuildWork = Join-Path ([System.IO.Path]::GetTempPath()) ("tmedia-msi-" + [Syste
 $PyDist = Join-Path $BuildWork 'pyinstaller-dist'
 $StageDir = Join-Path $BuildWork 'stage'
 New-Item -ItemType Directory -Force -Path $BuildWork, $PyDist, $StageDir, $OutDir | Out-Null
+$OutDir = (Resolve-Path $OutDir).Path
 
 try {
     Write-Host "[+] Installing build/runtime Python libraries..." -ForegroundColor Cyan

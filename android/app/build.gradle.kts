@@ -103,10 +103,14 @@ chaquopy {
             buildPython(pyBin)
         }
         pip {
+            options("--find-links", file("wheels").absolutePath)
+            install("pyaes==1.6.1")
             install("telethon==1.46.0")
             install("yt-dlp")
             install("requests")
             install("mutagen")
+            install("pycryptodome")
+            install("certifi")
         }
     }
 }
