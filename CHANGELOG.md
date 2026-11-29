@@ -32,8 +32,9 @@ All notable changes to tmedia are documented here. Format follows
   `Ctrl+C`, and sudden PC/device shutdowns. Automatically displays the
   **Incomplete Downloads** section in `tmedia --web`, Main Menu, and the
   Android app, supports HTTP `Range` (`206`), `yt-dlp` `continuedl`, and
-  MTProto chunk/offset resume (`--incomplete`, `--resume`, and one-tap Android
-  `Resume` / `Resume All`), and automatically clears each item from the list
+  MTProto chunk/offset resume (`--incomplete`, `--resume`, interactive **View List & Select One by One**,
+  **Continue Download All**, **Remove Completely**, and Android item selection /
+  `Continue All` / `Remove All`), and automatically clears each item from the list
   on completion.
 - Updated `install_tmedia.sh`, `upgrade_tmedia.sh`, `assets/setup_termux.sh`,
   `assets/setup_windows.ps1`, CI, and `--doctor` to include `yt-dlp` and

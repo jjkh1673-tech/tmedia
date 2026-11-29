@@ -20,8 +20,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -30,6 +33,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -170,6 +177,11 @@ fun IncompleteDownloadsSection(
 ) {
     if (items.isEmpty()) return
     val p = LocalStudioPalette.current
+    var selectedIds by remember(items) { mutableStateOf(emptySet<String>()) }
+    var confirmClearAll by remember { mutableStateOf(false) }
+
+    val totalRemBytes = items.mapNotNull { it.remainingBytes }.sum()
+    val hasKnownRem = items.any { it.remainingBytes != null }
 
     StudioCard(elevated = true) {
         Row(
@@ -187,29 +199,80 @@ fun IncompleteDownloadsSection(
                 Spacer(Modifier.width(8.dp))
                 StudioTag(label = "${items.size}", color = p.warning, softBg = p.surface)
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (items.size > 1) {
-                    TextButton(onClick = onResumeAll) {
-                        Text("Resume All", color = p.accent, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-                TextButton(onClick = onClearAll) {
-                    Text("Clear", color = p.inkMuted)
-                }
+            if (hasKnownRem && totalRemBytes > 0L) {
+                StudioTag(label = "${formatBytes(totalRemBytes)} left", color = p.ink, softBg = p.surface)
             }
         }
+        Spacer(Modifier.height(4.dp))
         Text(
-            text = "Saved automatically on interruption or shutdown. Resumed items clean up on completion.",
+            text = "Select items one by one, continue all at once, or remove partial files completely.",
             style = MaterialTheme.typography.labelMedium,
             color = p.inkMuted
         )
         Spacer(Modifier.height(10.dp))
 
+        // Bulk action controls: Continue All / Continue Selected / Remove All
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val selectedItems = items.filter { it.id in selectedIds }
+            if (selectedItems.isNotEmpty()) {
+                Button(
+                    onClick = {
+                        selectedItems.forEach(onResume)
+                        selectedIds = emptySet()
+                    },
+                    modifier = Modifier.weight(1f).height(40.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentOn)
+                ) {
+                    Text("Continue Selected (${selectedItems.size})", fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = {
+                        selectedItems.forEach(onDelete)
+                        selectedIds = emptySet()
+                    },
+                    modifier = Modifier.height(40.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, p.danger.copy(alpha = 0.5f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = p.danger)
+                ) {
+                    Text("Remove (${selectedItems.size})")
+                }
+            } else {
+                Button(
+                    onClick = onResumeAll,
+                    modifier = Modifier.weight(1f).height(40.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentOn)
+                ) {
+                    Text(
+                        if (items.size > 1) "Continue All (${items.size})" else "Continue Download",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                OutlinedButton(
+                    onClick = { confirmClearAll = true },
+                    modifier = Modifier.height(40.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, p.border),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = p.danger)
+                ) {
+                    Text("Remove All")
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items.forEach { item ->
+            items.forEachIndexed { idx, item ->
                 val tot = item.totalBytes
                 val rem = item.remainingBytes
                 val pct = if (tot != null && tot > 0L) (item.downloadedBytes.toFloat() / tot.toFloat()).coerceIn(0f, 1f) else null
+                val checked = item.id in selectedIds
                 val modeTag = when {
                     item.kind.startsWith("telegram") -> "TELEGRAM"
                     item.mediaMode.equals("mp3", true) -> "MP3"
@@ -222,7 +285,11 @@ fun IncompleteDownloadsSection(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
                         .background(p.surface)
-                        .border(1.dp, p.warning.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                        .border(
+                            1.dp,
+                            if (checked) p.accent else p.warning.copy(alpha = 0.4f),
+                            RoundedCornerShape(14.dp)
+                        )
                         .padding(14.dp)
                 ) {
                     Column {
@@ -231,8 +298,21 @@ fun IncompleteDownloadsSection(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
+                            if (items.size > 1) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { isChecked ->
+                                        selectedIds = if (isChecked) selectedIds + item.id else selectedIds - item.id
+                                    },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = p.accent,
+                                        uncheckedColor = p.inkMuted,
+                                        checkmarkColor = p.accentOn
+                                    )
+                                )
+                            }
                             Text(
-                                text = item.title,
+                                text = "[${idx + 1}] ${item.title}",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = p.ink,
                                 maxLines = 1,
@@ -306,14 +386,41 @@ fun IncompleteDownloadsSection(
                                 modifier = Modifier.height(40.dp),
                                 shape = RoundedCornerShape(10.dp),
                                 border = BorderStroke(1.dp, p.border),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = p.inkMuted)
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = p.danger)
                             ) {
-                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Remove", modifier = Modifier.size(16.dp))
+                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Remove completely", modifier = Modifier.size(16.dp))
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (confirmClearAll) {
+        AlertDialog(
+            onDismissRequest = { confirmClearAll = false },
+            containerColor = p.surface,
+            title = { Text("Remove All Completely?", color = p.ink, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    "This will permanently delete all ${items.size} incomplete entries and their partial temporary files.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = p.inkMuted
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmClearAll = false
+                        onClearAll()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = p.danger, contentColor = p.accentOn)
+                ) { Text("Remove Completely") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearAll = false }) { Text("Cancel", color = p.inkMuted) }
+            }
+        )
     }
 }

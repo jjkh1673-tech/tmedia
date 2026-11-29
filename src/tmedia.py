@@ -2591,6 +2591,10 @@ def render_incomplete_panel(items: list) -> Panel:
     table.add_column("Remaining", style="bold yellow", no_wrap=True)
     table.add_column("Issue / Status", style="red")
 
+    total_dl = 0
+    total_known = 0
+    total_rem = 0
+    unknown_count = 0
     for idx, item in enumerate(items, 1):
         when = str(item.get("updated_at") or item.get("started_at") or "-")
         mode_tag = str(item.get("quality_label") or item.get("mode") or item.get("kind") or "").upper()
@@ -2601,6 +2605,27 @@ def render_incomplete_panel(items: list) -> Panel:
         done_str, rem_str = _format_incomplete_progress(item)
         reason = shorten(str(item.get("reason") or "Stopped mid-download"), 36)
         table.add_row("[{0}]".format(idx), when, label, done_str, rem_str, reason)
+        total_dl += int(item.get("downloaded_bytes") or 0)
+        t_b = item.get("total_bytes")
+        r_b = item.get("remaining_bytes")
+        if t_b and int(t_b) > 0:
+            total_known += int(t_b)
+        if r_b is not None:
+            total_rem += int(r_b)
+        else:
+            unknown_count += 1
+
+    if len(items) > 1:
+        tot_done_str = "{0} / {1}".format(human_size(total_dl), human_size(total_known)) if total_known > 0 else human_size(total_dl)
+        tot_rem_str = "{0} left{1}".format(human_size(total_rem), " (+auto)" if unknown_count else "") if (total_rem > 0 or not unknown_count) else "unknown left"
+        table.add_row(
+            Text("—", style="dim"),
+            Text("TOTAL ({0} items)".format(len(items)), style="bold yellow"),
+            Text("Pending resume", style="dim"),
+            Text(tot_done_str, style="bold cyan"),
+            Text(tot_rem_str, style="bold yellow"),
+            Text("auto-cleaned on completion", style="dim"),
+        )
 
     return Panel(
         table,
@@ -2608,6 +2633,31 @@ def render_incomplete_panel(items: list) -> Panel:
         border_style="yellow",
         title_align="left",
     )
+
+
+def _parse_index_selection(raw: str, max_idx: int) -> list:
+    """Parse '1', '1,3', or '1-3' into unique 1-based indices within [1, max_idx]."""
+    chosen = []
+    seen = set()
+    for token in re.split(r"[\s,]+", (raw or "").strip()):
+        if not token:
+            continue
+        if "-" in token:
+            parts = token.split("-", 1)
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                a, b = int(parts[0]), int(parts[1])
+                step = 1 if a <= b else -1
+                for n in range(a, b + step, step):
+                    if 1 <= n <= max_idx and n not in seen:
+                        seen.add(n)
+                        chosen.append(n)
+                continue
+        if token.isdigit():
+            n = int(token)
+            if 1 <= n <= max_idx and n not in seen:
+                seen.add(n)
+                chosen.append(n)
+    return chosen
 
 
 async def download_http_file(
@@ -4167,39 +4217,68 @@ async def incomplete_menu_loop(opts: Options, client=None) -> None:
             return
         console.print(render_incomplete_panel(items))
         actions = Text()
-        actions.append("  [1..{0}] ".format(len(items)), style="bold cyan")
-        actions.append("Resume specific item by number\n", style="white")
-        actions.append("  [A]     ", style="bold cyan")
-        actions.append("Resume ALL incomplete downloads\n", style="white")
-        actions.append("  [D]     ", style="bold cyan")
-        actions.append("Delete one entry & its partial files\n", style="white")
-        actions.append("  [C]     ", style="bold cyan")
-        actions.append("Clear ALL incomplete entries & partial files\n", style="white")
-        actions.append("  [0]     ", style="dim cyan")
+        actions.append("  [1] ", style="bold cyan")
+        actions.append("View List & Select One by One (choose # e.g. 1 or 1,3 or 1-2)\n", style="white")
+        actions.append("  [2] ", style="bold cyan")
+        actions.append("Continue Download All ({0} item{1})\n".format(len(items), "" if len(items) == 1 else "s"), style="white")
+        actions.append("  [3] ", style="bold red")
+        actions.append("Remove Completely (one item or entire list + partial files)\n", style="white")
+        actions.append("  [0] ", style="dim cyan")
         actions.append("Back\n", style="dim")
-        console.print(Panel(actions, title="Incomplete Actions", border_style="yellow", title_align="left"))
+        console.print(Panel(actions, title="Incomplete Downloads Menu", border_style="yellow", title_align="left"))
 
-        valid = ["0", "a", "A", "d", "D", "c", "C"] + [str(i) for i in range(1, len(items) + 1)]
-        pick = Prompt.ask("[bold]Choose action[/]", choices=valid, default="A" if len(items) > 1 else "1").upper()
+        pick = Prompt.ask("[bold]Choose option[/]", choices=["0", "1", "2", "3"], default="1")
         if pick == "0":
             return
-        if pick == "A":
+        if pick == "2":
             await resume_all_incomplete(opts, client=client)
-        elif pick == "C":
-            if Confirm.ask("[bold red]Remove all incomplete entries and delete partial .part files?[/]", default=False):
-                removed = _clear_all_incomplete()
-                console.print(Text("[+] Cleared {0} incomplete item(s).".format(removed), style="yellow"))
-        elif pick == "D":
-            d_choices = ["0"] + [str(i) for i in range(1, len(items) + 1)]
-            d_pick = Prompt.ask("[bold]Item number to delete (or 0 to cancel)[/]", choices=d_choices, default="0")
-            if d_pick != "0":
-                victim = items[int(d_pick) - 1]
-                _remove_incomplete(victim["id"], cleanup_files=True)
-                console.print(Text("[+] Removed '{0}' and cleaned partial files.".format(victim.get("filename") or victim["id"]), style="yellow"))
-        elif pick.isdigit():
-            target = items[int(pick) - 1]
+        elif pick == "1":
+            raw_sel = Prompt.ask(
+                "[bold cyan]Select item # to resume (1..{0}, comma/range like 1,3, or 0 to cancel)[/]".format(len(items)),
+                default="1",
+            ).strip()
+            if raw_sel == "0" or not raw_sel:
+                continue
+            indices = _parse_index_selection(raw_sel, len(items))
+            if not indices:
+                console.print(Text("[!] Invalid selection. Enter item numbers from 1 to {0}.".format(len(items)), style="yellow"))
+                continue
             with Reporter(console, opts.workers) as reporter:
-                await resume_incomplete_entry(target, opts, reporter, client=client)
+                if len(indices) > 1:
+                    reporter.start_overall(len(indices))
+                for idx in indices:
+                    target = items[idx - 1]
+                    reporter.say("[*] Resuming [{0}]: {1}".format(idx, target.get("filename") or target.get("title") or target.get("source_url")), "cyan")
+                    await resume_incomplete_entry(target, opts, reporter, client=client)
+                    if len(indices) > 1:
+                        reporter.advance_overall()
+        elif pick == "3":
+            rm_mode = Prompt.ask(
+                "[bold]Remove [1] Specific item(s)  [2] Remove ALL completely  [0] Cancel[/]",
+                choices=["0", "1", "2"],
+                default="1",
+            )
+            if rm_mode == "0":
+                continue
+            if rm_mode == "2":
+                if Confirm.ask("[bold red]Remove ALL incomplete entries and delete all partial .part files?[/]", default=False):
+                    removed = _clear_all_incomplete()
+                    console.print(Text("[+] Removed {0} incomplete item(s) completely.".format(removed), style="yellow"))
+            else:
+                raw_rm = Prompt.ask(
+                    "[bold]Enter item # to remove completely (1..{0}, or 0 to cancel)[/]".format(len(items)),
+                    default="0",
+                ).strip()
+                if raw_rm == "0" or not raw_rm:
+                    continue
+                rm_indices = _parse_index_selection(raw_rm, len(items))
+                if not rm_indices:
+                    console.print(Text("[!] Invalid item number.", style="yellow"))
+                    continue
+                for idx in rm_indices:
+                    victim = items[idx - 1]
+                    _remove_incomplete(victim["id"], cleanup_files=True)
+                    console.print(Text("[+] Removed '{0}' completely (entry + partial files).".format(victim.get("filename") or victim["id"]), style="yellow"))
 
 
 async def web_menu_loop(opts: Options) -> None:

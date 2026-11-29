@@ -994,6 +994,59 @@ try:
        "Android execute_download resumes via HTTP Range to exact 600KB")
     ta.remove_incomplete(res_and2["job_id"], delete_files=True)
     ok(json.loads(ta.list_incomplete())["items"] == [], "Android remove_incomplete cleans entry and staging files")
+
+    # 7. Incomplete Menu UX: selection parser, total footer row, [1] select one by one, [2] continue all, [3] remove completely
+    ok(m._parse_index_selection("1", 3) == [1], "single selection parses")
+    ok(m._parse_index_selection("1, 3, 1", 4) == [1, 3], "comma selection deduplicates cleanly")
+    ok(m._parse_index_selection("2-4", 4) == [2, 3, 4], "range selection parses")
+    ok(m._parse_index_selection("99", 2) == [], "out-of-range selection rejected safely")
+
+    p1 = inc_cfg / "a.part"
+    p2 = inc_cfg / "b.part"
+    p3 = inc_cfg / "c.part"
+    for p in (p1, p2, p3):
+        p.write_bytes(b"1234")
+    for idx_k, part_p in enumerate((p1, p2, p3), 1):
+        m._upsert_incomplete({
+            "id": f"ux-{idx_k}",
+            "kind": "http",
+            "title": f"Item {idx_k}",
+            "filename": f"item_{idx_k}.bin",
+            "source_url": inc_url,
+            "dest_dir": str(DOWNLOADS),
+            "part_path": str(part_p),
+            "downloaded_bytes": 1000 * idx_k,
+            "total_bytes": 5000,
+            "remaining_bytes": 5000 - (1000 * idx_k),
+            "reason": "Stopped",
+        })
+    pnl = m.render_incomplete_panel(m.load_incomplete_items())
+    ok("TOTAL (3 items)" in str(pnl.renderable.columns[1]._cells), "incomplete table includes TOTAL summary row")
+
+    # Test [1] Select one by one (e.g. "2") & [3] Remove specific item ("1") & [3]->[2] Remove ALL completely
+    answers = iter(["1", "2", "3", "1", "1", "3", "2"])
+    confirms = iter([True])
+    resumed_ids = []
+    orig_resume_one = m.resume_incomplete_entry
+    orig_confirm_ask = m.Confirm.ask
+    async def fake_resume_one(entry, *a, **kw):
+        resumed_ids.append(entry["id"])
+        m._remove_incomplete(entry["id"], cleanup_files=True)
+        return "downloaded"
+    m.resume_incomplete_entry = fake_resume_one
+    m.Prompt.ask = lambda *a, **kw: next(answers, "0")
+    m.Confirm.ask = lambda *a, **kw: next(confirms, False)
+    m.console.print = lambda *a, **kw: None
+    try:
+        run(m.incomplete_menu_loop(opts(interactive=True)))
+    finally:
+        m.resume_incomplete_entry = orig_resume_one
+        m.Prompt.ask = orig_prompt_ask
+        m.Confirm.ask = orig_confirm_ask
+        m.console.print = orig_con_print
+    ok(resumed_ids == ["ux-2"], "option [1] resumed selected item #2 and cleaned it up")
+    ok(m.load_incomplete_items() == [], "option [3] removed remaining entries completely")
+    ok(not p1.exists() and not p2.exists() and not p3.exists(), "option [3] deleted all .part files completely")
 finally:
     m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE = old_cfg_tup
     inc_srv.shutdown()
