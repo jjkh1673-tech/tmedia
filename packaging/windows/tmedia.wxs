@@ -1,0 +1,53 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="tmedia"
+           Manufacturer="tmedia contributors"
+           Version="$(var.AppVersion)"
+           UpgradeCode="E4B7F1E2-8C43-4F81-9A25-5B17C2E14091"
+           Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="TmediaIcon.ico" SourceFile="tmedia.ico" />
+    <Property Id="ARPPRODUCTICON" Value="TmediaIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/jjkh1673-tech/tmedia" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
+    <ui:WixUI Id="WixUI_InstallDir" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="tmedia" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="tmedia" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(var.StageDir)\**" />
+    </ComponentGroup>
+
+    <Component Id="PathAndShortcut" Guid="A93F6D21-72E1-41F5-B3AC-1988D60B9D10" Directory="INSTALLFOLDER">
+      <Environment Id="TMediaPathEnv"
+                   Name="PATH"
+                   Value="[INSTALLFOLDER]"
+                   Permanent="no"
+                   Part="last"
+                   Action="set"
+                   System="yes" />
+      <Shortcut Id="StartMenuShortcut"
+                Directory="ApplicationProgramsFolder"
+                Name="tmedia"
+                Description="Launch tmedia Telegram &amp; Web Media Downloader CLI"
+                Target="[INSTALLFOLDER]tmedia.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="TmediaIcon.ico" />
+      <RemoveFolder Id="CleanAppProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKLM" Key="Software\tmedia" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="ProductFeature" Title="tmedia CLI" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="PathAndShortcut" />
+    </Feature>
+  </Package>
+</Wix>

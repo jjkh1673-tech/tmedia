@@ -29,6 +29,20 @@ All notable changes to tmedia are documented here. Format follows
   `assets/setup_windows.ps1`, CI, and `--doctor` to include `yt-dlp` and
   report/install optional `ffmpeg`.
 
+### Added — Direct Zero-Command Native Installers (`APK`, `.msi`, `.deb`)
+- **Android Native App (`android/`)**: dual-ABI release APKs for **64-bit
+  (`arm64-v8a`)** and **32-bit (`armeabi-v7a`)** with a Jetpack Compose Studio
+  UI, 5 selectable themes (*Obsidian Studio*, *Nordic Paper*, *Emerald Console*,
+  *Cinema Noir*, *Amber Atelier*), embedded Chaquopy Python 3.11 + Telethon
+  MTProto + `yt-dlp` + FFmpegKit MP3/MP4 muxing, MediaStore `Downloads/tmedia/`
+  saving, Share-Sheet URL interception, and `.tar.gz` zero-login profile transfer.
+- **Windows CLI MSI (`packaging/windows/`)**: WiX v5 per-machine `.msi`
+  installer bundling standalone PyInstaller `tmedia.exe` CLI + `ffmpeg`, system
+  `PATH` entry, and Start Menu CLI shortcut (CLI only).
+- **Linux DEB (`packaging/linux/`)**: `tmedia_1.5.0_all.deb` CLI package
+  (also provided at `assets/tmedia_1.5.0_all.deb`) and GitHub Actions
+  `.github/workflows/release.yml` automated multi-platform Release builds.
+
 ## [1.4.1] — 2026-11-19
 
 ### Changed

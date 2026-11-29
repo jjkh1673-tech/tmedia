@@ -1,0 +1,1404 @@
+# -*- coding: utf-8 -*-
+"""
+tmedia_android.py -- Chaquopy Python 3.11 engine for the tmedia Android app.
+
+Runs inside the APK on both 32-bit (armeabi-v7a) and 64-bit (arm64-v8a):
+  * Real Telethon MTProto single-account client (public/private /c/, t.me/s/,
+    tg://, folders, archived+saved dialogs, Saved Messages forwards, ?comment=,
+    grouped_id album anchors, WebPage/Game/PaidMedia).
+  * Text-only formatted Markdown (.md) export with UTF-16 entities + context naming.
+  * Universal Web Downloader (PDF/ZIP/files via HEAD+Range, yt-dlp MP4/MP3 +
+    adaptive stream split ready for Kotlin FFmpegKit muxing, and HTML scanner).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import http.cookiejar
+import json
+import mimetypes
+import os
+import posixpath
+import re
+import shutil
+import sqlite3
+import tarfile
+import time
+import unicodedata
+import uuid
+from datetime import datetime
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Optional
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.request import HTTPCookieProcessor, Request, build_opener
+
+from telethon import TelegramClient, functions, helpers
+import telethon.errors as tg_errors
+from telethon.tl import types
+
+__version__ = "1.5.0"
+
+HOME_DIR = Path(os.environ.get("HOME") or os.path.expanduser("~"))
+CONFIG_DIR = HOME_DIR / ".config" / "tmedia"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+SESSION_FILE = CONFIG_DIR / "session.session"
+STAGING_DIR = HOME_DIR / "staging"
+PROFILE_MEMBERS = ("config.json", "session.session")
+
+TELEGRAM_HOSTS = {
+    "t.me",
+    "www.t.me",
+    "telegram.me",
+    "www.telegram.me",
+    "telegram.dog",
+    "www.telegram.dog",
+}
+
+_WEB_USER_AGENT = (
+    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+)
+_VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv", ".ts"}
+_AUDIO_EXTS = {".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac", ".wma"}
+_STREAM_EXTS = {".m3u8", ".mpd"}
+_DIRECT_FILE_EXTS = {
+    ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz",
+    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".csv",
+    ".epub", ".mobi", ".apk", ".deb", ".rpm", ".exe", ".msi", ".dmg", ".iso",
+    ".bin", ".img", ".json", ".xml", ".txt", ".md", ".svg", ".png", ".jpg",
+    ".jpeg", ".webp", ".gif", ".bmp", ".tiff",
+}
+_DIRECT_MIME_PREFIXES = (
+    "application/pdf",
+    "application/zip",
+    "application/x-zip",
+    "application/x-rar",
+    "application/x-7z",
+    "application/x-tar",
+    "application/gzip",
+    "application/x-gzip",
+    "application/msword",
+    "application/vnd.",
+    "application/epub",
+    "application/json",
+    "application/xml",
+    "text/plain",
+    "text/csv",
+    "image/",
+)
+
+
+class TMediaError(Exception):
+    """User-facing error."""
+
+
+def ensure_dirs() -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    STAGING_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def humanize_error(exc: Exception) -> str:
+    if isinstance(exc, TMediaError):
+        return str(exc)
+    name = type(exc).__name__
+    msg = str(exc)
+    mapping = {
+        "ChannelPrivateError": "Private channel/group is inaccessible (this account is not a member).",
+        "ChatForwardsRestrictedError": "Saving/forwarding is restricted by the owner of this chat.",
+        "ChannelInvalidError": "Channel does not exist or link is invalid.",
+        "MsgIdInvalidError": "Message ID does not exist or was deleted.",
+        "UsernameInvalidError": "That Telegram username does not exist.",
+        "UsernameNotOccupiedError": "That Telegram username does not exist.",
+        "PhoneCodeInvalidError": "Invalid verification code. Please check and retry.",
+        "PhoneCodeExpiredError": "Verification code expired. Request a new code.",
+        "SessionPasswordNeededError": "Two-factor authentication password is required.",
+        "PasswordHashInvalidError": "Incorrect two-factor password.",
+        "AuthKeyUnregisteredError": "Telegram session expired. Please reconnect your account.",
+        "FloodWaitError": "Telegram rate limit hit. Wait a moment and try again.",
+        "ApiIdInvalidError": "Invalid Telegram API ID or API Hash.",
+    }
+    if name in mapping:
+        return mapping[name]
+    if "Could not find the input entity" in msg:
+        return "Could not resolve this chat with your connected Telegram account."
+    return msg.splitlines()[0][:180] if msg else name
+
+
+def safe_filename(name: str) -> str:
+    cleaned = name.replace("\x00", "").replace("\\", "/")
+    cleaned = os.path.basename(cleaned)
+    cleaned = "".join(ch for ch in cleaned if ch.isprintable()).strip()
+    cleaned = re.sub(r'[<>:"/\\|?*]+', " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if cleaned in {"", ".", ".."}:
+        return "tmedia_file"
+    if len(cleaned.encode("utf-8", "ignore")) <= 200:
+        return cleaned
+    stem, ext = os.path.splitext(cleaned)
+    ext_b = ext.encode("utf-8", "ignore")[:24]
+    stem_b = stem.encode("utf-8", "ignore")[: 200 - len(ext_b)]
+    return stem_b.decode("utf-8", "ignore") + ext_b.decode("utf-8", "ignore")
+
+
+# ---------------------------------------------------------------------------
+# Telegram Link Parsing & Deep Single-Account Resolution
+# ---------------------------------------------------------------------------
+
+
+def is_telegram_url(raw: str) -> bool:
+    text = (raw or "").strip().strip("\"'<>,;")
+    if not text:
+        return False
+    if text.lower().startswith("tg://"):
+        return True
+    candidate = text if "://" in text else "https://" + text.lstrip("/")
+    host = (urlparse(candidate).hostname or "").lower()
+    return host in TELEGRAM_HOSTS
+
+
+def parse_link(raw: str) -> dict:
+    text = (raw or "").strip().strip("\"'<>,;")
+    if not text:
+        raise TMediaError("Empty link.")
+    if text.lower().startswith("tg://"):
+        p = urlparse(text)
+        act = (p.netloc or "").lower()
+        qs = parse_qs(p.query)
+        if act == "resolve":
+            dom = (qs.get("domain") or [""])[0].strip().lstrip("@")
+            post_raw = (qs.get("post") or [""])[0].strip()
+            if not dom or not post_raw.isdigit():
+                raise TMediaError("Unsupported tg://resolve link.")
+            return {
+                "raw": raw,
+                "entity": dom,
+                "channel_id": None,
+                "message_id": int(post_raw),
+                "topic_id": int(qs["thread"][0]) if qs.get("thread") and qs["thread"][0].isdigit() else None,
+                "comment_id": int(qs["comment"][0]) if qs.get("comment") and qs["comment"][0].isdigit() else None,
+                "kind": "public",
+                "single": "single" in qs,
+            }
+        if act == "privatepost":
+            ch = (qs.get("channel") or [""])[0].strip()
+            post_raw = (qs.get("post") or [""])[0].strip()
+            if not ch.isdigit() or not post_raw.isdigit():
+                raise TMediaError("Unsupported tg://privatepost link.")
+            cid = int(ch)
+            return {
+                "raw": raw,
+                "entity": int("-100" + str(cid)),
+                "channel_id": cid,
+                "message_id": int(post_raw),
+                "topic_id": int(qs["thread"][0]) if qs.get("thread") and qs["thread"][0].isdigit() else None,
+                "comment_id": int(qs["comment"][0]) if qs.get("comment") and qs["comment"][0].isdigit() else None,
+                "kind": "private",
+                "single": "single" in qs,
+            }
+        raise TMediaError("Unsupported tg:// link.")
+
+    if "://" not in text:
+        text = "https://" + text.lstrip("/")
+    p = urlparse(text)
+    if (p.hostname or "").lower() not in TELEGRAM_HOSTS:
+        raise TMediaError("Not a Telegram link.")
+    segs = [s for s in posixpath.normpath(p.path).split("/") if s and s != "."]
+    if not segs or segs[0].startswith("+") or segs[0].lower() == "joinchat":
+        raise TMediaError("Channel invite links cannot download posts directly; open a post link instead.")
+    if segs[0].lower() == "s" and len(segs) >= 2:
+        segs = segs[1:]
+    qs = parse_qs(p.query)
+    comment_id = int(qs["comment"][0]) if qs.get("comment") and qs["comment"][0].isdigit() else None
+    topic_hint = int(qs["thread"][0]) if qs.get("thread") and qs["thread"][0].isdigit() else None
+    single = "single" in qs
+
+    if segs[0].lower() == "c":
+        if len(segs) == 3 and segs[1].isdigit() and segs[2].isdigit():
+            cid = int(segs[1])
+            return {
+                "raw": raw, "entity": int("-100" + str(cid)), "channel_id": cid,
+                "message_id": int(segs[2]), "topic_id": topic_hint, "comment_id": comment_id,
+                "kind": "private", "single": single,
+            }
+        if len(segs) == 4 and segs[1].isdigit() and segs[2].isdigit() and segs[3].isdigit():
+            cid = int(segs[1])
+            return {
+                "raw": raw, "entity": int("-100" + str(cid)), "channel_id": cid,
+                "message_id": int(segs[3]), "topic_id": int(segs[2]), "comment_id": comment_id,
+                "kind": "private", "single": single,
+            }
+        raise TMediaError("Invalid private Telegram post link.")
+
+    if len(segs) >= 2 and segs[1].isdigit():
+        return {
+            "raw": raw, "entity": segs[0].lstrip("@"), "channel_id": None,
+            "message_id": int(segs[1]), "topic_id": topic_hint, "comment_id": comment_id,
+            "kind": "public", "single": single,
+        }
+    if len(segs) >= 3 and segs[1].isdigit() and segs[2].isdigit():
+        return {
+            "raw": raw, "entity": segs[0].lstrip("@"), "channel_id": None,
+            "message_id": int(segs[2]), "topic_id": int(segs[1]), "comment_id": comment_id,
+            "kind": "public", "single": single,
+        }
+    raise TMediaError("Could not parse Telegram post link.")
+
+
+def _load_creds_dict() -> Optional[dict]:
+    if not CONFIG_FILE.is_file():
+        return None
+    try:
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        api_id = int(data.get("api_id") or 0)
+        api_hash = str(data.get("api_hash") or "").strip()
+        phone = str(data.get("phone") or "").strip()
+        if api_id > 0 and len(api_hash) == 32:
+            return {"api_id": api_id, "api_hash": api_hash, "phone": phone}
+    except Exception:
+        pass
+    return None
+
+
+def _save_creds_dict(api_id: int, api_hash: str, phone: str) -> None:
+    ensure_dirs()
+    CONFIG_FILE.write_text(
+        json.dumps({"api_id": int(api_id), "api_hash": api_hash.strip(), "phone": phone.strip()}, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _is_valid_session() -> bool:
+    if not SESSION_FILE.is_file() or SESSION_FILE.stat().st_size == 0:
+        return False
+    try:
+        con = sqlite3.connect(str(SESSION_FILE))
+        cur = con.execute("SELECT auth_key FROM sessions LIMIT 1")
+        row = cur.fetchone()
+        con.close()
+        return bool(row and row[0])
+    except Exception:
+        return False
+
+
+def get_telegram_status() -> str:
+    ensure_dirs()
+    creds = _load_creds_dict()
+    valid_session = _is_valid_session()
+    user_label = ""
+    if creds and valid_session:
+        async def _probe():
+            client = TelegramClient(str(SESSION_FILE), creds["api_id"], creds["api_hash"])
+            await client.connect()
+            try:
+                if await client.is_user_authorized():
+                    me = await client.get_me()
+                    return ("@" + me.username) if getattr(me, "username", None) else (getattr(me, "first_name", None) or str(me.id))
+                return None
+            finally:
+                await client.disconnect()
+        try:
+            res = asyncio.run(_probe())
+            if res:
+                user_label = res
+            else:
+                valid_session = False
+        except Exception:
+            pass
+    return json.dumps({
+        "has_credentials": bool(creds),
+        "api_id": str(creds["api_id"]) if creds else "",
+        "phone": creds["phone"] if creds else "",
+        "authorized": bool(creds and valid_session),
+        "account": user_label or (creds["phone"] if (creds and valid_session) else ""),
+        "config_dir": str(CONFIG_DIR),
+    })
+
+
+_PENDING_AUTH = {}
+
+
+def request_telegram_code(api_id_str: str, api_hash: str, phone: str) -> str:
+    ensure_dirs()
+    try:
+        api_id = int(api_id_str.strip())
+    except Exception:
+        return json.dumps({"ok": False, "error": "API ID must be a valid integer."})
+    api_hash = (api_hash or "").strip()
+    phone = (phone or "").strip()
+    if len(api_hash) != 32 or not re.fullmatch(r"[0-9a-fA-F]{32}", api_hash):
+        return json.dumps({"ok": False, "error": "API Hash must be 32 hexadecimal characters."})
+    if not phone:
+        return json.dumps({"ok": False, "error": "Enter your Telegram phone number (e.g. +8801... )."})
+    _save_creds_dict(api_id, api_hash, phone)
+
+    async def _send():
+        client = TelegramClient(str(SESSION_FILE), api_id, api_hash)
+        await client.connect()
+        try:
+            if await client.is_user_authorized():
+                me = await client.get_me()
+                return {"ok": True, "already_authorized": True, "account": "@" + me.username if getattr(me, "username", None) else phone}
+            sent = await client.send_code_request(phone)
+            _PENDING_AUTH["phone_code_hash"] = sent.phone_code_hash
+            _PENDING_AUTH["phone"] = phone
+            return {"ok": True, "already_authorized": False}
+        finally:
+            await client.disconnect()
+
+    try:
+        return json.dumps(asyncio.run(_send()))
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": humanize_error(exc)})
+
+
+def verify_telegram_code(code: str, password: str = "") -> str:
+    creds = _load_creds_dict()
+    if not creds:
+        return json.dumps({"ok": False, "error": "Save API ID and API Hash first."})
+
+    async def _verify():
+        client = TelegramClient(str(SESSION_FILE), creds["api_id"], creds["api_hash"])
+        await client.connect()
+        try:
+            if not await client.is_user_authorized():
+                try:
+                    if code.strip() and _PENDING_AUTH.get("phone_code_hash"):
+                        await client.sign_in(
+                            phone=_PENDING_AUTH.get("phone") or creds["phone"],
+                            code=code.strip(),
+                            phone_code_hash=_PENDING_AUTH["phone_code_hash"],
+                        )
+                    elif password:
+                        await client.sign_in(password=password)
+                    else:
+                        return {"ok": False, "error": "Enter the verification code sent to Telegram."}
+                except tg_errors.SessionPasswordNeededError:
+                    if password:
+                        await client.sign_in(password=password)
+                    else:
+                        return {"ok": False, "needs_password": True, "error": "2FA password required."}
+            me = await client.get_me()
+            who = ("@" + me.username) if getattr(me, "username", None) else (getattr(me, "first_name", None) or creds["phone"])
+            return {"ok": True, "account": who}
+        finally:
+            await client.disconnect()
+
+    try:
+        return json.dumps(asyncio.run(_verify()))
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": humanize_error(exc)})
+
+
+def import_profile_archive(tar_path: str) -> str:
+    ensure_dirs()
+    p = Path(tar_path)
+    if not p.is_file():
+        return json.dumps({"ok": False, "error": "Selected archive does not exist."})
+    try:
+        restored = []
+        with tarfile.open(str(p), "r:*") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                base = os.path.basename(member.name.replace("\\", "/"))
+                if member.name.startswith("/") or ".." in Path(member.name).parts or base not in PROFILE_MEMBERS:
+                    continue
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                dest = CONFIG_DIR / base
+                dest.write_bytes(src.read())
+                os.chmod(dest, 0o600)
+                restored.append(base)
+        if not restored:
+            return json.dumps({"ok": False, "error": "Archive does not contain config.json or session.session."})
+        return json.dumps({"ok": True, "restored": restored})
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": humanize_error(exc)})
+
+
+def export_profile_archive(dest_path: str) -> str:
+    ensure_dirs()
+    existing = [CONFIG_DIR / n for n in PROFILE_MEMBERS if (CONFIG_DIR / n).is_file()]
+    if not existing:
+        return json.dumps({"ok": False, "error": "No saved config or session to export yet."})
+    try:
+        with tarfile.open(dest_path, "w:gz") as tf:
+            for item in existing:
+                tf.add(str(item), arcname=item.name)
+        return json.dumps({"ok": True, "path": dest_path})
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": humanize_error(exc)})
+
+
+def logout_telegram() -> str:
+    for item in (SESSION_FILE, CONFIG_FILE):
+        try:
+            item.unlink(missing_ok=True)
+        except OSError:
+            pass
+    _PENDING_AUTH.clear()
+    return json.dumps({"ok": True})
+
+
+async def _resolve_private_chat(client: TelegramClient, link: dict):
+    cid = link["channel_id"]
+    candidates = [link["entity"], types.PeerChannel(cid)]
+    if cid:
+        candidates.append(types.PeerChat(cid))
+    for cand in candidates:
+        try:
+            ent = await client.get_input_entity(cand)
+            if ent is not None:
+                return ent
+        except Exception:
+            pass
+    try:
+        res = await client(functions.channels.GetChannelsRequest(id=[types.InputChannel(cid, 0)]))
+        if getattr(res, "chats", None):
+            return res.chats[0]
+    except Exception:
+        pass
+    try:
+        res = await client(functions.messages.GetChatsRequest(id=[cid]))
+        if getattr(res, "chats", None):
+            return res.chats[0]
+    except Exception:
+        pass
+    try:
+        flt = await client(functions.messages.GetDialogFiltersRequest())
+        for f in getattr(flt, "filters", None) or []:
+            for peer in list(getattr(f, "pinned_peers", None) or []) + list(getattr(f, "include_peers", None) or []):
+                if getattr(peer, "channel_id", None) == cid and getattr(peer, "access_hash", None) is not None:
+                    res = await client(functions.channels.GetChannelsRequest(id=[types.InputChannel(cid, peer.access_hash)]))
+                    if getattr(res, "chats", None):
+                        return res.chats[0]
+    except Exception:
+        pass
+    for folder in (None, 0, 1):
+        try:
+            kw = {} if folder is None else {"folder": folder}
+            async for dlg in client.iter_dialogs(**kw):
+                ent = getattr(dlg, "entity", None)
+                if getattr(ent, "id", None) == cid:
+                    return ent
+        except Exception:
+            pass
+    return None
+
+
+async def _recover_saved_forward(client: TelegramClient, link: dict):
+    cid = link["channel_id"]
+    if link["kind"] != "private" or cid is None:
+        return None
+    try:
+        hist = await client.get_messages("me", limit=100)
+    except Exception:
+        return None
+    for msg in hist or []:
+        fwd = getattr(msg, "fwd_from", None)
+        if not fwd:
+            continue
+        for peer, pid in (
+            (getattr(fwd, "from_id", None), getattr(fwd, "channel_post", None)),
+            (getattr(fwd, "saved_from_peer", None), getattr(fwd, "saved_from_msg_id", None)),
+        ):
+            if getattr(peer, "channel_id", None) == cid and pid == link["message_id"]:
+                return msg
+    return None
+
+
+async def _resolve_message(client: TelegramClient, link: dict):
+    ent = link["entity"]
+    msg = None
+    try:
+        msg = await client.get_messages(ent, ids=link["message_id"])
+    except Exception:
+        if link["kind"] == "private":
+            resolved = await _resolve_private_chat(client, link)
+            if resolved is not None:
+                ent = resolved
+                msg = await client.get_messages(ent, ids=link["message_id"])
+            else:
+                fwd = await _recover_saved_forward(client, link)
+                if fwd is not None:
+                    return ent, fwd
+                raise TMediaError(
+                    "Private channel {0} could not be reached. Ensure this Telegram account is a member or forward the post to Saved Messages.".format(link["channel_id"])
+                )
+        else:
+            raise
+    if msg is None:
+        raise TMediaError("Post #{0} not found or deleted.".format(link["message_id"]))
+    if link.get("comment_id"):
+        try:
+            disc = await client(functions.messages.GetDiscussionMessageRequest(peer=ent, msg_id=link["message_id"]))
+            msgs = getattr(disc, "messages", None) or []
+            if msgs:
+                peer = getattr(msgs[0], "peer_id", None) or ent
+                c_msg = await client.get_messages(peer, ids=link["comment_id"])
+                if c_msg is not None:
+                    msg = c_msg
+                    ent = peer
+        except Exception:
+            pass
+    if getattr(msg, "file", None) is None and getattr(msg, "grouped_id", None):
+        gid = msg.grouped_id
+        try:
+            sibs = await client.get_messages(getattr(msg, "peer_id", None) or ent, ids=list(range(max(1, link["message_id"] - 5), link["message_id"] + 6)))
+            for s in sibs or []:
+                if s is not None and getattr(s, "grouped_id", None) == gid and getattr(s, "file", None) is not None:
+                    return ent, s
+        except Exception:
+            pass
+    return ent, msg
+
+
+def _inspect_media(message, link: dict) -> Optional[dict]:
+    media = getattr(message, "media", None)
+    file_obj = getattr(message, "file", None)
+    doc = getattr(message, "document", None)
+    web = getattr(message, "web_preview", None)
+    if web is not None:
+        doc = doc or getattr(web, "document", None)
+    if file_obj is not None:
+        name = getattr(file_obj, "name", None)
+        if not name:
+            ext = getattr(file_obj, "ext", None) or ".bin"
+            stamp = (getattr(message, "date", None) or datetime.now()).strftime("%Y-%m-%d_%H-%M-%S")
+            name = "telegram_{0}_{1}{2}".format(stamp, getattr(message, "id", link["message_id"]), ext)
+        return {
+            "name": safe_filename(name),
+            "size": getattr(file_obj, "size", None) or (getattr(doc, "size", None) if doc else None),
+            "mime": getattr(file_obj, "mime_type", None) or "application/octet-stream",
+        }
+    if doc is not None:
+        fname = None
+        for attr in getattr(doc, "attributes", None) or []:
+            if hasattr(attr, "file_name") and attr.file_name:
+                fname = attr.file_name
+                break
+        if not fname:
+            fname = "document_{0}{1}".format(link["message_id"], mimetypes.guess_extension(getattr(doc, "mime_type", "") or "") or ".bin")
+        return {"name": safe_filename(fname), "size": getattr(doc, "size", None), "mime": getattr(doc, "mime_type", "") or "application/octet-stream"}
+    if isinstance(media, types.MessageMediaGame) and getattr(media, "game", None):
+        g = media.game
+        gdoc = getattr(g, "document", None)
+        if gdoc is not None:
+            return {"name": safe_filename((getattr(g, "short_name", None) or "game") + ".mp4"), "size": getattr(gdoc, "size", None), "mime": "video/mp4"}
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Text Formatting & Context-Aware Naming (.md)
+# ---------------------------------------------------------------------------
+
+
+def _entity_wrappers(entity):
+    cls = type(entity).__name__
+    if cls == "MessageEntityBold":
+        return "**", "**", "inline"
+    if cls == "MessageEntityItalic":
+        return "*", "*", "inline"
+    if cls == "MessageEntityUnderline":
+        return "__", "__", "inline"
+    if cls == "MessageEntityStrike":
+        return "~~", "~~", "inline"
+    if cls == "MessageEntitySpoiler":
+        return "||", "||", "inline"
+    if cls == "MessageEntityCode":
+        return "`", "`", "code"
+    if cls == "MessageEntityPre":
+        lang = (getattr(entity, "language", None) or "").strip()
+        return ("```{0}\n".format(lang) if lang else "```\n"), "\n```", "pre"
+    if cls in {"MessageEntityBlockquote", "MessageEntityBlockQuote"}:
+        return "", "", "quote"
+    if cls == "MessageEntityTextUrl":
+        return "[", "]({0})".format(getattr(entity, "url", "") or ""), "link"
+    return None
+
+
+def format_telegram_text(text: str, entities=None) -> str:
+    if not text:
+        return ""
+    if not entities:
+        return text
+    surrogate = helpers.add_surrogate(text)
+    total_u16 = len(surrogate)
+    spans = []
+    quotes = []
+    for idx, ent in enumerate(entities):
+        wrapped = _entity_wrappers(ent)
+        if wrapped is None:
+            continue
+        start = max(0, min(getattr(ent, "offset", 0), total_u16))
+        end = max(start, min(start + max(0, getattr(ent, "length", 0)), total_u16))
+        while start < end and surrogate[start] in (" ", "\t", "\n", "\r"):
+            start += 1
+        while end > start and surrogate[end - 1] in (" ", "\t", "\n", "\r"):
+            end -= 1
+        if start >= end:
+            continue
+        op, cl, kind = wrapped
+        if kind == "quote":
+            quotes.append((start, end))
+        else:
+            spans.append((start, end, idx, op, cl))
+
+    events = {}
+    for start, end, idx, op, cl in spans:
+        events.setdefault(start, []).append((1, -(end - start), idx, op))
+        events.setdefault(end, []).append((0, -(end - start), -idx, cl))
+    for s, e in quotes:
+        events.setdefault(s, []).append((0, 0, -999999, ""))
+        events.setdefault(e, []).append((0, 0, -999999, ""))
+
+    out = []
+    pos = 0
+    for b in sorted(events.keys()):
+        if b > pos:
+            out.append(helpers.del_surrogate(surrogate[pos:b]))
+        pos = b
+        for _prio, _ls, _idx, tok in sorted(events[b]):
+            if tok:
+                out.append(tok)
+    if pos < total_u16:
+        out.append(helpers.del_surrogate(surrogate[pos:]))
+    result = "".join(out)
+    if quotes:
+        qlines = []
+        for ln in result.splitlines():
+            qlines.append("> " + ln if ln.strip() else ">")
+        # apply quote marker cleanly via line detection when blockquotes exist
+        # (for single/multi-line posts keep exact structure)
+        sur_out_lines = []
+        pos_u16 = 0
+        for ln in text.splitlines(keepends=True):
+            l_len = len(helpers.add_surrogate(ln))
+            in_q = any(s <= pos_u16 < e for s, e in quotes)
+            sur_out_lines.append((in_q, ln))
+            pos_u16 += l_len
+        if any(flag for flag, _ in sur_out_lines):
+            res_lines = result.splitlines()
+            rebuilt = []
+            for idx_l, rln in enumerate(res_lines):
+                flag = sur_out_lines[idx_l][0] if idx_l < len(sur_out_lines) else False
+                rebuilt.append(("> " + rln) if (flag and not rln.startswith(">")) else rln)
+            result = "\n".join(rebuilt)
+    return result
+
+
+def suggest_text_filename(raw_text: str, entities=None, message_id: int = 0, text_format: str = "md") -> str:
+    ext = ".md" if text_format == "md" else ".txt"
+    for ln in (raw_text or "").splitlines():
+        clean = re.sub(r"^[\s#>*\-_=~━─•📌🔥✅⚡💡🚀📌📎✨👉▶]+", "", ln).strip()
+        if not clean or re.fullmatch(r"[@#]\S+(?:\s*[|,]\s*[@#]\S+)*", clean):
+            continue
+        clean = re.sub(r"https?://\S+", "", clean).strip()
+        if len(clean) >= 4:
+            words = clean.split()
+            short = " ".join(words[:8])[:64].strip(" .,-:")
+            if short:
+                return safe_filename(short + ext)
+    return safe_filename("telegram_post_{0}{1}".format(message_id or datetime.now().strftime("%Y%m%d_%H%M%S"), ext))
+
+
+# ---------------------------------------------------------------------------
+# Universal Web Probe, yt-dlp Inspector & HTML Scanner
+# ---------------------------------------------------------------------------
+
+
+def normalize_web_url(raw: str) -> str:
+    text = (raw or "").strip().strip("\"'<>,;")
+    if not text:
+        raise TMediaError("Paste a valid URL.")
+    if "://" not in text:
+        text = "https://" + text.lstrip("/")
+    p = urlparse(text)
+    if (p.scheme or "").lower() not in {"http", "https"} or not p.netloc:
+        raise TMediaError("Unsupported URL. Use an http://, https://, or Telegram link.")
+    if (p.hostname or "").lower().endswith("dropbox.com") and p.path:
+        qs = parse_qs(p.query, keep_blank_values=True)
+        if qs.get("dl") != ["1"]:
+            qs["dl"] = ["1"]
+            flat = [(k, v) for k, vals in qs.items() for v in (vals or [""])]
+            text = urlunparse(p._replace(query=urlencode(flat)))
+    return text
+
+
+def _parse_content_disposition(header: Optional[str]) -> Optional[str]:
+    if not header:
+        return None
+    m1 = re.search(r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)", header)
+    if m1:
+        return unquote(m1.group(1)).strip().strip("\"'")
+    m2 = re.search(r'filename\s*=\s*"([^"\r\n]+)"', header)
+    if m2:
+        return unquote(m2.group(1)).strip()
+    m3 = re.search(r"filename\s*=\s*([^;\r\n]+)", header)
+    if m3:
+        return unquote(m3.group(1)).strip().strip("\"'")
+    return None
+
+
+def _url_ext(url: str, disp: Optional[str] = None) -> str:
+    if disp:
+        e = os.path.splitext(disp)[1].lower()
+        if e:
+            return e
+    path = unquote(urlparse(url).path or "")
+    return ".tar.gz" if path.lower().endswith(".tar.gz") else os.path.splitext(path)[1].lower()
+
+
+def probe_http_url(url: str, timeout: int = 16) -> Optional[dict]:
+    opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    hdrs = {"User-Agent": _WEB_USER_AGENT, "Accept": "*/*", "Connection": "close"}
+
+    def attempt(method: str, extra=None):
+        h = dict(hdrs)
+        if extra:
+            h.update(extra)
+        req = Request(url, headers=h, method=method)
+        with opener.open(req, timeout=timeout) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            clen = None
+            cl_raw = resp.headers.get("Content-Length")
+            if cl_raw and cl_raw.strip().isdigit():
+                clen = int(cl_raw.strip())
+            elif resp.headers.get("Content-Range"):
+                mcr = re.search(r"/(\d+)$", resp.headers.get("Content-Range", "").strip())
+                if mcr:
+                    clen = int(mcr.group(1))
+            return {
+                "url": url,
+                "final_url": resp.geturl() or url,
+                "content_type": ctype,
+                "content_length": clen,
+                "disposition_name": _parse_content_disposition(resp.headers.get("Content-Disposition")),
+            }
+
+    try:
+        return attempt("HEAD")
+    except HTTPError as exc:
+        if exc.code in {400, 403, 405, 406, 501}:
+            try:
+                return attempt("GET", {"Range": "bytes=0-4095"})
+            except Exception:
+                return None
+        if exc.code == 404:
+            raise TMediaError("Page or file not found (HTTP 404).")
+        return None
+    except Exception:
+        return None
+
+
+def _derive_http_filename(probe: dict, forced_ext: Optional[str] = None) -> str:
+    name = probe.get("disposition_name")
+    if not name:
+        base = unquote(os.path.basename(urlparse(probe["final_url"]).path.rstrip("/")))
+        if base and base not in {"download", "file", "index.php", "index.html"}:
+            name = base
+    if not name:
+        host = (urlparse(probe["final_url"]).hostname or "download").replace("www.", "").split(".")[0] or "file"
+        name = "{0}_{1}".format(host, datetime.now().strftime("%Y%m%d_%H%M%S"))
+    stem, ext = os.path.splitext(name)
+    if forced_ext:
+        name = stem + forced_ext
+    elif not ext and probe.get("content_type"):
+        g = mimetypes.guess_extension(probe["content_type"])
+        if g == ".jpe":
+            g = ".jpg"
+        if g:
+            name += g
+    return safe_filename(name)
+
+
+def _is_video_probe(probe: Optional[dict], raw_url: str) -> bool:
+    if probe:
+        ext = _url_ext(probe["final_url"], probe.get("disposition_name"))
+        if probe["content_type"].startswith("video/") or ext in (_VIDEO_EXTS | _STREAM_EXTS):
+            return True
+    return _url_ext(raw_url) in (_VIDEO_EXTS | _STREAM_EXTS)
+
+
+def _is_audio_probe(probe: Optional[dict], raw_url: str) -> bool:
+    if probe:
+        ext = _url_ext(probe["final_url"], probe.get("disposition_name"))
+        if probe["content_type"].startswith("audio/") or ext in _AUDIO_EXTS:
+            return True
+    return _url_ext(raw_url) in _AUDIO_EXTS
+
+
+def _is_direct_file_probe(probe: Optional[dict], raw_url: str) -> bool:
+    if not probe or _is_video_probe(probe, raw_url) or _is_audio_probe(probe, raw_url):
+        return False
+    ct = probe["content_type"]
+    if ct in {"text/html", "application/xhtml+xml"}:
+        return False
+    ext = _url_ext(probe["final_url"], probe.get("disposition_name"))
+    return (
+        ct.startswith(_DIRECT_MIME_PREFIXES)
+        or ct == "application/octet-stream"
+        or ext in _DIRECT_FILE_EXTS
+        or bool(probe.get("disposition_name"))
+    )
+
+
+class _HTMLMediaParser(HTMLParser):
+    def __init__(self, base_url: str):
+        super().__init__()
+        self.base_url = base_url
+        self.items = []
+        self._in_a = False
+        self._href = None
+        self._text = []
+
+    def _add(self, prio: int, kind: str, raw_url: Optional[str], label: str = ""):
+        val = (raw_url or "").strip()
+        if not val or val.startswith(("data:", "javascript:", "mailto:", "#")):
+            return
+        full = urljoin(self.base_url, val)
+        if urlparse(full).scheme in {"http", "https"}:
+            self.items.append((prio, kind, full, label.strip()))
+
+    def handle_starttag(self, tag: str, attrs):
+        attr = dict((k.lower(), v) for k, v in attrs if k)
+        t = tag.lower()
+        if t == "meta":
+            prop = (attr.get("property") or attr.get("name") or "").lower()
+            if prop in {"og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"}:
+                self._add(1, "VIDEO", attr.get("content"), prop)
+            elif prop in {"og:audio", "og:audio:url"}:
+                self._add(2, "AUDIO", attr.get("content"), prop)
+        elif t in {"video", "audio", "source"}:
+            self._add(1, "AUDIO" if t == "audio" else "VIDEO", attr.get("src") or attr.get("data-src"), attr.get("label") or attr.get("res") or "")
+        elif t == "a" and attr.get("href"):
+            self._in_a = True
+            self._href = attr["href"]
+            self._text = []
+
+    def handle_data(self, data: str):
+        if self._in_a and data:
+            self._text.append(data)
+
+    def handle_endtag(self, tag: str):
+        if tag.lower() == "a" and self._in_a:
+            href, label = self._href, " ".join(self._text).strip()
+            self._in_a = False
+            self._href = None
+            self._text = []
+            if href:
+                full = urljoin(self.base_url, href)
+                ext = _url_ext(full)
+                if ext in (_VIDEO_EXTS | _STREAM_EXTS):
+                    self._add(2, "VIDEO", full, label)
+                elif ext in _AUDIO_EXTS:
+                    self._add(2, "AUDIO", full, label)
+                elif ext == ".pdf":
+                    self._add(2, "PDF", full, label)
+                elif ext in _DIRECT_FILE_EXTS:
+                    self._add(3, "FILE", full, label)
+
+
+def extract_html_media_candidates(base_url: str, html_text: str):
+    parser = _HTMLMediaParser(base_url)
+    try:
+        parser.feed(html_text)
+    except Exception:
+        pass
+    raw_items = list(parser.items)
+    unescaped = html_text.replace("\\/", "/")
+    for m_url in re.finditer(
+        r"https?://[^\s\"'<>\\]+\.(?:m3u8|mpd|mp4|webm|mkv|mp3|m4a|pdf|zip)(?:\?[^\s\"'<>\\]*)?",
+        unescaped,
+        re.I,
+    ):
+        u = m_url.group(0).rstrip(".,;)]}")
+        ext = _url_ext(u)
+        k = "VIDEO" if ext in (_VIDEO_EXTS | _STREAM_EXTS) else ("AUDIO" if ext in _AUDIO_EXTS else ("PDF" if ext == ".pdf" else "FILE"))
+        raw_items.append((2, k, u, ""))
+    raw_items.sort(key=lambda x: x[0])
+    seen = set()
+    out = []
+    for _prio, kind, u, label in raw_items:
+        if u in seen or u == base_url:
+            continue
+        seen.add(u)
+        fname = unquote(os.path.basename(urlparse(u).path)) or label or u[:42]
+        out.append({"kind": kind, "url": u, "filename": fname})
+    return out
+
+
+class _SilentLogger:
+    def debug(self, m): pass
+    def info(self, m): pass
+    def warning(self, m): pass
+    def error(self, m): pass
+
+
+def summarize_ytdlp_formats(info: dict, probe: Optional[dict] = None):
+    formats = list(info.get("formats") or [])
+    has_video = False
+    has_audio = False
+    best_by_height = {}
+    best_audio = None
+
+    for fmt in formats:
+        vc = fmt.get("vcodec") or "unknown"
+        ac = fmt.get("acodec") or "unknown"
+        fs = fmt.get("filesize") or fmt.get("filesize_approx")
+        if vc != "none":
+            has_video = True
+        if ac != "none":
+            has_audio = True
+            if vc == "none":
+                if best_audio is None or (fmt.get("abr") or 0) > (best_audio.get("abr") or 0):
+                    best_audio = fmt
+        h = fmt.get("height")
+        if vc != "none" and isinstance(h, int) and h > 0:
+            both = ac != "none"
+            score = (1 if both else 0, 1 if fmt.get("ext") == "mp4" else 0, float(fmt.get("fps") or 0), float(fmt.get("tbr") or 0))
+            prev = best_by_height.get(h)
+            if prev is None or score > prev[0]:
+                best_by_height[h] = (score, fmt)
+
+    if not has_video and not has_audio:
+        has_video = True
+        has_audio = True
+
+    aud_size = int((best_audio.get("filesize") or best_audio.get("filesize_approx") or 0)) if best_audio else 0
+    qualities = []
+    for h in sorted(best_by_height.keys(), reverse=True):
+        _, fmt = best_by_height[h]
+        both = (fmt.get("acodec") or "unknown") != "none"
+        fs = fmt.get("filesize") or fmt.get("filesize_approx")
+        est = (int(fs) + (0 if both else aud_size)) if fs else None
+        if est is None and probe and probe.get("content_length") and len(best_by_height) == 1:
+            est = probe["content_length"]
+        tag = "4K" if h >= 2160 else ("2K" if h >= 1440 else ("FullHD" if h == 1080 else ("HD" if h == 720 else "")))
+        fps = fmt.get("fps")
+        note = " · ".join([p for p in [tag, "{0}fps".format(int(fps)) if (fps and fps >= 45) else "", "FFmpeg merge" if not both else "MP4 direct"] if p])
+        qualities.append({
+            "label": "{0}p".format(h),
+            "height": h,
+            "size_bytes": est,
+            "note": note,
+            "progressive": both,
+            "format_id": str(fmt.get("format_id") or ""),
+        })
+
+    if has_video and not qualities:
+        raw_sz = info.get("filesize") or info.get("filesize_approx") or (probe.get("content_length") if probe else None)
+        qualities.append({"label": "Original MP4", "height": 9999, "size_bytes": int(raw_sz) if raw_sz else None, "note": "exact source", "progressive": True, "format_id": "best"})
+        for th in (1080, 720, 480, 360):
+            qualities.append({"label": "{0}p (MP4)".format(th), "height": th, "size_bytes": None, "note": "FFmpeg scaled", "progressive": True, "format_id": "scale:{0}".format(th)})
+    return has_video, has_audio, qualities
+
+
+def inspect_url(raw_url: str, mode_hint: str = "auto") -> str:
+    """
+    Inspect a Telegram or Web URL and return JSON describing available actions.
+    """
+    try:
+        raw = (raw_url or "").strip()
+        if not raw:
+            return json.dumps({"ok": False, "error": "Please enter or paste a link first."})
+
+        if is_telegram_url(raw) or mode_hint in {"telegram", "telegram_text"}:
+            link = parse_link(raw)
+            creds = _load_creds_dict()
+            if not creds or not _is_valid_session():
+                return json.dumps({"ok": False, "error": "Connect your Telegram account in the Telegram tab first (one-time setup or profile import)."})
+
+            async def _inspect_tg():
+                client = TelegramClient(str(SESSION_FILE), creds["api_id"], creds["api_hash"])
+                await client.connect()
+                try:
+                    if not await client.is_user_authorized():
+                        raise TMediaError("Telegram session expired. Reconnect in the Telegram tab.")
+                    _ent, msg = await _resolve_message(client, link)
+                    media_info = _inspect_media(msg, link)
+                    raw_text = getattr(msg, "message", None) or getattr(msg, "raw_text", None) or ""
+                    if mode_hint == "telegram_text" or (media_info is None and raw_text.strip()):
+                        if not raw_text.strip():
+                            raise TMediaError("This Telegram post contains neither media nor text.")
+                        return {
+                            "ok": True,
+                            "kind": "telegram_text",
+                            "url": raw,
+                            "title": suggest_text_filename(raw_text, getattr(msg, "entities", None), link["message_id"], "md"),
+                            "preview": raw_text[:280],
+                            "size_bytes": len(raw_text.encode("utf-8")),
+                        }
+                    if media_info is None:
+                        raise TMediaError("No downloadable file or text found on this Telegram post.")
+                    return {
+                        "ok": True,
+                        "kind": "telegram_media",
+                        "url": raw,
+                        "title": media_info["name"],
+                        "filename": media_info["name"],
+                        "size_bytes": media_info["size"],
+                        "mime_type": media_info["mime"],
+                    }
+                finally:
+                    await client.disconnect()
+
+            return json.dumps(asyncio.run(_inspect_tg()))
+
+        url = normalize_web_url(raw)
+        probe = probe_http_url(url)
+        if _is_direct_file_probe(probe, url):
+            return json.dumps({
+                "ok": True,
+                "kind": "direct_file",
+                "url": probe["final_url"],
+                "title": _derive_http_filename(probe),
+                "filename": _derive_http_filename(probe),
+                "content_type": probe["content_type"],
+                "size_bytes": probe["content_length"],
+            })
+        if _is_audio_probe(probe, url) and probe:
+            return json.dumps({
+                "ok": True,
+                "kind": "audio",
+                "url": probe["final_url"],
+                "title": _derive_http_filename(probe),
+                "filename": _derive_http_filename(probe),
+                "content_type": probe["content_type"],
+                "size_bytes": probe["content_length"],
+            })
+
+        target = probe["final_url"] if probe else url
+        try:
+            import yt_dlp
+            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True, "logger": _SilentLogger(), "http_headers": {"User-Agent": _WEB_USER_AGENT}, "socket_timeout": 18}) as ydl:
+                info = ydl.extract_info(target, download=False)
+            if isinstance(info, dict) and info.get("_type") == "playlist":
+                entries = [e for e in (info.get("entries") or []) if e]
+                if entries:
+                    info = entries[0]
+            if isinstance(info, dict):
+                hv, ha, quals = summarize_ytdlp_formats(info, probe=probe)
+                return json.dumps({
+                    "ok": True,
+                    "kind": "video",
+                    "url": info.get("webpage_url") or target,
+                    "title": str(info.get("title") or "Video"),
+                    "site": str(info.get("extractor_key") or info.get("extractor") or "Web"),
+                    "duration": int(info.get("duration") or 0),
+                    "has_video": hv,
+                    "has_audio": ha,
+                    "qualities": quals,
+                })
+        except Exception:
+            pass
+
+        if probe and _is_video_probe(probe, url):
+            fake = {"title": os.path.splitext(_derive_http_filename(probe))[0], "formats": []}
+            _, _, quals = summarize_ytdlp_formats(fake, probe=probe)
+            return json.dumps({
+                "ok": True,
+                "kind": "video",
+                "url": probe["final_url"],
+                "title": fake["title"],
+                "site": urlparse(probe["final_url"]).hostname or "Direct MP4",
+                "duration": 0,
+                "has_video": True,
+                "has_audio": True,
+                "qualities": quals,
+                "raw_mp4": True,
+            })
+
+        opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        with opener.open(Request(target, headers={"User-Agent": _WEB_USER_AGENT}), timeout=16) as resp:
+            final_u = resp.geturl() or target
+            html_txt = resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace")
+        cands = extract_html_media_candidates(final_u, html_txt)
+        if cands:
+            return json.dumps({"ok": True, "kind": "html_gallery", "url": final_u, "items": cands[:30]})
+        return json.dumps({"ok": False, "error": "No downloadable file, video or media found on that URL."})
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": humanize_error(exc)})
+
+
+def execute_download(
+    raw_url: str,
+    kind: str,
+    media_mode: str = "mp4",
+    quality_height: int = 0,
+    format_id: str = "",
+    text_format: str = "md",
+    progress_cb=None,
+    cancel_flag=None,
+) -> str:
+    """
+    Download into STAGING_DIR and return JSON describing the produced file(s) and
+    optional FFmpegKit action (`none`, `mux_mp4`, `to_mp3`, `scale_mp4`) for Kotlin.
+    """
+    ensure_dirs()
+    job_dir = STAGING_DIR / uuid.uuid4().hex
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    def emit(phase: str, done: int, total: int, speed: float):
+        if progress_cb is not None:
+            try:
+                progress_cb.onProgress(phase, int(done), int(total or 0), float(speed or 0.0))
+            except Exception:
+                pass
+
+    def cancelled() -> bool:
+        try:
+            return bool(cancel_flag is not None and cancel_flag.get())
+        except Exception:
+            return False
+
+    try:
+        if kind in {"telegram_media", "telegram_text"}:
+            link = parse_link(raw_url)
+            creds = _load_creds_dict()
+            if not creds or not _is_valid_session():
+                return json.dumps({"ok": False, "error": "Telegram account not connected."})
+
+            async def _tg_dl():
+                client = TelegramClient(str(SESSION_FILE), creds["api_id"], creds["api_hash"])
+                await client.connect()
+                try:
+                    _ent, msg = await _resolve_message(client, link)
+                    if kind == "telegram_text":
+                        raw_txt = getattr(msg, "message", None) or getattr(msg, "raw_text", None) or ""
+                        ents = getattr(msg, "entities", None)
+                        if not raw_txt.strip():
+                            raise TMediaError("No text found in this Telegram post.")
+                        fname = suggest_text_filename(raw_txt, ents, link["message_id"], text_format)
+                        body = raw_txt if text_format == "plain" else format_telegram_text(raw_txt, ents)
+                        out_p = job_dir / fname
+                        out_p.write_text(body.rstrip("\n") + "\n", encoding="utf-8")
+                        emit("Done", out_p.stat().st_size, out_p.stat().st_size, 0.0)
+                        return {"ok": True, "file_path": str(out_p), "filename": fname, "mime_type": "text/markdown" if fname.endswith(".md") else "text/plain", "ffmpeg_action": "none"}
+
+                    info = _inspect_media(msg, link)
+                    if info is None:
+                        raise TMediaError("No media file found on this Telegram post.")
+                    out_p = job_dir / info["name"]
+                    t0 = time.monotonic()
+
+                    def cb(rec, tot):
+                        if cancelled():
+                            raise TMediaError("Download cancelled.")
+                        dt = max(0.05, time.monotonic() - t0)
+                        emit("Downloading", rec, tot, rec / dt)
+
+                    await client.download_media(msg, file=str(out_p), progress_callback=cb)
+                    if not out_p.exists() or out_p.stat().st_size == 0:
+                        raise TMediaError("Downloaded file is empty.")
+                    return {"ok": True, "file_path": str(out_p), "filename": info["name"], "mime_type": info["mime"], "ffmpeg_action": "none"}
+                finally:
+                    await client.disconnect()
+
+            return json.dumps(asyncio.run(_tg_dl()))
+
+        url = normalize_web_url(raw_url)
+        probe = probe_http_url(url)
+        if kind in {"direct_file", "audio"} or (probe and (_is_direct_file_probe(probe, url) or _is_audio_probe(probe, url))):
+            p = probe or {"final_url": url, "content_type": "application/octet-stream", "content_length": None, "disposition_name": None}
+            fname = _derive_http_filename(p)
+            out_p = job_dir / fname
+            opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+            t0 = time.monotonic()
+            received = 0
+            with opener.open(Request(p["final_url"], headers={"User-Agent": _WEB_USER_AGENT}), timeout=30) as resp:
+                cl = resp.headers.get("Content-Length")
+                tot = int(cl) if (cl and cl.strip().isdigit()) else (p.get("content_length") or 0)
+                with open(out_p, "wb") as fh:
+                    while True:
+                        if cancelled():
+                            raise TMediaError("Download cancelled.")
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        received += len(chunk)
+                        dt = max(0.05, time.monotonic() - t0)
+                        emit("Downloading", received, tot, received / dt)
+            want_mp3 = (media_mode == "mp3" and not fname.lower().endswith(".mp3"))
+            target_name = (os.path.splitext(fname)[0] + ".mp3") if want_mp3 else fname
+            return json.dumps({
+                "ok": True,
+                "file_path": str(out_p),
+                "filename": target_name,
+                "mime_type": "audio/mpeg" if want_mp3 else (p.get("content_type") or "application/octet-stream"),
+                "ffmpeg_action": "to_mp3" if want_mp3 else "none",
+            })
+
+        # Video / YouTube / Social / Raw MP4
+        if probe and _is_video_probe(probe, url) and _url_ext(probe["final_url"], probe.get("disposition_name")) in _VIDEO_EXTS and (format_id in {"", "best"} or format_id.startswith("scale:")):
+            fname = _derive_http_filename(probe, forced_ext=".mp3" if media_mode == "mp3" else ".mp4")
+            raw_p = job_dir / ("raw_" + fname)
+            opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+            t0 = time.monotonic()
+            received = 0
+            with opener.open(Request(probe["final_url"], headers={"User-Agent": _WEB_USER_AGENT}), timeout=30) as resp:
+                cl = resp.headers.get("Content-Length")
+                tot = int(cl) if (cl and cl.strip().isdigit()) else (probe.get("content_length") or 0)
+                with open(raw_p, "wb") as fh:
+                    while True:
+                        if cancelled():
+                            raise TMediaError("Download cancelled.")
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        received += len(chunk)
+                        emit("Downloading", received, tot, received / max(0.05, time.monotonic() - t0))
+            if media_mode == "mp3":
+                return json.dumps({"ok": True, "file_path": str(raw_p), "filename": fname, "mime_type": "audio/mpeg", "ffmpeg_action": "to_mp3"})
+            if format_id.startswith("scale:"):
+                h_scale = int(format_id.split(":")[1])
+                return json.dumps({"ok": True, "file_path": str(raw_p), "filename": fname, "mime_type": "video/mp4", "ffmpeg_action": "scale_mp4", "scale_height": h_scale})
+            return json.dumps({"ok": True, "file_path": str(raw_p), "filename": fname, "mime_type": "video/mp4", "ffmpeg_action": "none"})
+
+        import yt_dlp
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True, "logger": _SilentLogger(), "http_headers": {"User-Agent": _WEB_USER_AGENT}}) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if isinstance(info, dict) and info.get("_type") == "playlist":
+            entries = [e for e in (info.get("entries") or []) if e]
+            if entries:
+                info = entries[0]
+        title = safe_filename(str(info.get("title") or info.get("id") or "video"))
+        stem = os.path.splitext(title)[0]
+
+        def hook_factory(phase_lbl: str):
+            t0 = time.monotonic()
+            def _h(d):
+                if cancelled():
+                    raise TMediaError("Download cancelled.")
+                if d.get("status") == "downloading":
+                    dl = int(d.get("downloaded_bytes") or 0)
+                    tot = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+                    emit(phase_lbl, dl, tot, dl / max(0.05, time.monotonic() - t0))
+            return _h
+
+        if media_mode == "mp3":
+            out_tmpl = str(job_dir / "audio_src.%(ext)s")
+            with yt_dlp.YoutubeDL({
+                "quiet": True, "no_warnings": True, "noplaylist": True,
+                "logger": _SilentLogger(),
+                "format": "bestaudio/best",
+                "outtmpl": out_tmpl,
+                "progress_hooks": [hook_factory("Fetching audio")],
+                "http_headers": {"User-Agent": _WEB_USER_AGENT},
+            }) as ydl:
+                ydl.download([info.get("webpage_url") or url])
+            produced = max(job_dir.iterdir(), key=lambda p: p.stat().st_size)
+            return json.dumps({
+                "ok": True,
+                "file_path": str(produced),
+                "filename": safe_filename(stem + ".mp3"),
+                "mime_type": "audio/mpeg",
+                "ffmpeg_action": "to_mp3",
+            })
+
+        # MP4 download: check if progressive format exists at chosen height or download split streams for Kotlin FFmpegKit mux
+        _, _, quals = summarize_ytdlp_formats(info, probe=probe)
+        chosen = None
+        if quality_height > 0:
+            exact = [q for q in quals if q["height"] == quality_height]
+            chosen = exact[0] if exact else (next((q for q in quals if q["height"] <= quality_height), quals[-1]) if quals else None)
+        elif quals:
+            chosen = quals[0]
+
+        entry_url = info.get("webpage_url") or url
+        if chosen and chosen["progressive"]:
+            is_scale = chosen["format_id"].startswith("scale:")
+            fmt_spec = (
+                "best[vcodec!=none][acodec!=none]/best"
+                if is_scale
+                else ("{0}/best[vcodec!=none][acodec!=none]/best".format(chosen["format_id"]) if chosen["format_id"] else "best[vcodec!=none][acodec!=none]/best")
+            )
+            with yt_dlp.YoutubeDL({
+                "quiet": True, "no_warnings": True, "noplaylist": True,
+                "logger": _SilentLogger(),
+                "format": fmt_spec,
+                "outtmpl": str(job_dir / "video_prog.%(ext)s"),
+                "progress_hooks": [hook_factory("Downloading MP4")],
+                "http_headers": {"User-Agent": _WEB_USER_AGENT},
+            }) as ydl:
+                ydl.download([entry_url])
+            produced = max(job_dir.iterdir(), key=lambda p: p.stat().st_size)
+            if is_scale:
+                return json.dumps({
+                    "ok": True,
+                    "file_path": str(produced),
+                    "filename": safe_filename(stem + ".mp4"),
+                    "mime_type": "video/mp4",
+                    "ffmpeg_action": "scale_mp4",
+                    "scale_height": int(chosen["format_id"].split(":")[1]),
+                })
+            return json.dumps({
+                "ok": True,
+                "file_path": str(produced),
+                "filename": safe_filename(stem + (produced.suffix or ".mp4")),
+                "mime_type": "video/mp4",
+                "ffmpeg_action": "none",
+            })
+
+        # Adaptive high-res MP4: download video + audio separately, then mux losslessly in Kotlin FFmpegKit!
+        h_target = chosen["height"] if chosen else 1080
+        v_fmt = "{0}/bestvideo[height={1}]/bestvideo[height<={1}]/bestvideo".format(chosen["format_id"], h_target) if (chosen and chosen["format_id"]) else "bestvideo"
+        with yt_dlp.YoutubeDL({
+            "quiet": True, "no_warnings": True, "noplaylist": True,
+            "logger": _SilentLogger(),
+            "format": v_fmt,
+            "outtmpl": str(job_dir / "vpart.%(ext)s"),
+            "progress_hooks": [hook_factory("Video stream")],
+            "http_headers": {"User-Agent": _WEB_USER_AGENT},
+        }) as ydl:
+            ydl.download([entry_url])
+        v_file = next((p for p in job_dir.iterdir() if p.name.startswith("vpart.")), None)
+
+        with yt_dlp.YoutubeDL({
+            "quiet": True, "no_warnings": True, "noplaylist": True,
+            "logger": _SilentLogger(),
+            "format": "bestaudio[ext=m4a]/bestaudio",
+            "outtmpl": str(job_dir / "apart.%(ext)s"),
+            "progress_hooks": [hook_factory("Audio stream")],
+            "http_headers": {"User-Agent": _WEB_USER_AGENT},
+        }) as ydl:
+            ydl.download([entry_url])
+        a_file = next((p for p in job_dir.iterdir() if p.name.startswith("apart.")), None)
+
+        if v_file and a_file:
+            return json.dumps({
+                "ok": True,
+                "file_path": str(v_file),
+                "audio_path": str(a_file),
+                "filename": safe_filename(stem + ".mp4"),
+                "mime_type": "video/mp4",
+                "ffmpeg_action": "mux_mp4",
+            })
+        produced = max(job_dir.iterdir(), key=lambda p: p.stat().st_size)
+        return json.dumps({"ok": True, "file_path": str(produced), "filename": safe_filename(stem + ".mp4"), "mime_type": "video/mp4", "ffmpeg_action": "none"})
+    except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        return json.dumps({"ok": False, "error": humanize_error(exc)})
+
+
+def doctor_info() -> str:
+    import sys as _sys
+    import telethon
+    try:
+        import yt_dlp
+        yt_ver = getattr(getattr(yt_dlp, "version", None), "__version__", "installed")
+    except Exception:
+        yt_ver = "missing"
+    return json.dumps({
+        "app_version": __version__,
+        "python": "{0}.{1}.{2}".format(*_sys.version_info[:3]),
+        "telethon": getattr(telethon, "__version__", "installed"),
+        "yt_dlp": yt_ver,
+        "config_dir": str(CONFIG_DIR),
+        "session_valid": _is_valid_session(),
+    })

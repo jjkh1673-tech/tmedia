@@ -2,12 +2,13 @@ name: CI
 
 on:
   push:
+    branches: [ main ]
   pull_request:
   workflow_dispatch:
 
 jobs:
   checks:
-    name: Syntax, embedded-source sync & CLI smoke
+    name: Syntax, embedded-source sync, packaging & CLI smoke
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -24,14 +25,20 @@ jobs:
           bash -n upgrade_tmedia.sh
           bash -n assets/setup_termux.sh
           bash -n scripts/publish_github.sh
+          bash -n packaging/linux/build_deb.sh
 
-      - name: Python syntax + embedded sources are in sync
+      - name: Python syntax, Android engine syntax, WiX XML & embedded-source sync
         run: |
           python3 - <<'PY'
-          import ast, re
+          import ast, re, xml.etree.ElementTree as ET
           from pathlib import Path
+
           src = Path('src/tmedia.py').read_text(encoding='utf-8')
           ast.parse(src)
+          ast.parse(Path('android/app/src/main/python/tmedia_android.py').read_text(encoding='utf-8'))
+          ET.parse('packaging/windows/tmedia.wxs')
+          ET.parse('android/app/src/main/AndroidManifest.xml')
+
           pattern = re.compile(
               r"cat > \"\$TM_PY\" <<'__TMEDIA_PY_SOURCE_9F3C21__'\n(.*?)\n__TMEDIA_PY_SOURCE_9F3C21__\n",
               re.S,
@@ -40,8 +47,13 @@ jobs:
               match = pattern.search(Path(name).read_text(encoding='utf-8'))
               assert match, f'{name}: embedded heredoc block missing'
               assert match.group(1) + '\n' == src, f'{name}: embedded source is out of sync'
-          print('OK: src/tmedia.py parses and both scripts embed it verbatim')
+          print('OK: src/tmedia.py, tmedia_android.py, tmedia.wxs, manifest and shell installers verified')
           PY
+
+      - name: Build .deb sanity check
+        run: |
+          bash packaging/linux/build_deb.sh /tmp/deb-out
+          dpkg-deb --info /tmp/deb-out/tmedia_*.deb
 
       - name: Install runtime dependencies
         run: pip install --quiet "Telethon>=1.36,<2" "rich>=13,<15" "yt-dlp"
@@ -59,8 +71,8 @@ jobs:
 
       - name: Secret guard
         run: |
-          if git ls-files | grep -Ei '(^|/)([^/]*\.session|config\.json|\.env|tmedia-profile-[^/]*\.tar\.gz)$'; then
-            echo "::error::A Telegram session or credential file is tracked by git."
+          if git ls-files | grep -Ei '(^|/)([^/]*\.session|config\.json|\.env|tmedia-profile-[^/]*\.tar\.gz|.*\.jks|.*\.keystore)$'; then
+            echo "::error::A Telegram session, credential or keystore file is tracked by git."
             exit 1
           fi
-          echo "OK: no sessions or credentials tracked"
+          echo "OK: no sessions, credentials or keystores tracked"

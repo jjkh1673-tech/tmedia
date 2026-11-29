@@ -1,0 +1,188 @@
+name: Build & Release Installers (APK + MSI + DEB)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (leave empty to build artifacts only)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  linux-deb:
+    name: Linux DEB Package (CLI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build .deb package
+        run: |
+          chmod +x packaging/linux/build_deb.sh
+          bash packaging/linux/build_deb.sh dist
+          ls -lh dist/
+          dpkg-deb --info dist/tmedia_*.deb
+          dpkg-deb --contents dist/tmedia_*.deb
+
+      - name: Test .deb install & uninstall on Ubuntu
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ./dist/tmedia_*.deb
+          tmedia --version
+          tmedia --doctor
+          sudo apt-get remove -y tmedia
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tmedia-linux-deb
+          path: dist/*.deb
+
+  windows-msi:
+    name: Windows x64 MSI Installer (CLI)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install WiX Toolset v5
+        run: dotnet tool install --global wix --version 5.0.2
+
+      - name: Install WiX UI extension
+        run: wix extension add -g WixToolset.UI.wixext/5.0.2
+
+      - name: Build standalone CLI EXE + MSI
+        shell: pwsh
+        run: |
+          .\packaging\windows\build_msi.ps1 -OutDir dist
+          Get-ChildItem dist\
+
+      - name: Test silent MSI install & CLI smoke
+        shell: pwsh
+        run: |
+          $msi = (Get-Item dist\tmedia-*.msi).FullName
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /l*v msi-install.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Get-Content msi-install.log -Tail 80
+            throw "msiexec install failed with $($p.ExitCode)"
+          }
+          & "C:\Program Files\tmedia\tmedia.exe" --version
+          & "C:\Program Files\tmedia\tmedia.exe" --doctor
+          $u = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "msiexec uninstall failed with $($u.ExitCode)" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tmedia-windows-msi
+          path: dist/*.msi
+
+  android-apk:
+    name: Android APKs (32-bit armeabi-v7a & 64-bit arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Prepare Android release signing keystore
+        run: |
+          if [[ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]]; then
+            mkdir -p /tmp/ks
+            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > /tmp/ks/tmedia.jks
+            echo "ANDROID_KEYSTORE_PATH=/tmp/ks/tmedia.jks" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASS=${{ secrets.ANDROID_KEYSTORE_PASS }}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=${{ secrets.ANDROID_KEY_ALIAS }}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASS=${{ secrets.ANDROID_KEY_PASS }}" >> "$GITHUB_ENV"
+          else
+            mkdir -p /tmp/ks
+            keytool -genkeypair -v -keystore /tmp/ks/tmedia.jks \
+              -storetype PKCS12 -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias tmedia -storepass tmedia-release -keypass tmedia-release \
+              -dname "CN=tmedia, OU=Mobile, O=tmedia, L=World, S=Net, C=US"
+            echo "ANDROID_KEYSTORE_PATH=/tmp/ks/tmedia.jks" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASS=tmedia-release" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=tmedia" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASS=tmedia-release" >> "$GITHUB_ENV"
+          fi
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          echo "CHAQUOPY_BUILD_PYTHON=$(which python3.11)" >> "$GITHUB_ENV"
+
+      - name: Build 32-bit (armeabi-v7a) and 64-bit (arm64-v8a) release APKs
+        run: gradle -p android assembleArm32Release assembleArm64Release --no-daemon
+
+      - name: Package & verify split APKs
+        run: |
+          VERSION="$(python3 -c 'import re, pathlib; print(re.search(r"versionName\s*=\s*\"([^\"]+)\"", pathlib.Path("android/app/build.gradle.kts").read_text()).group(1))')"
+          mkdir -p dist
+          ARM32_APK="$(find android/app/build/outputs/apk/arm32/release -name '*.apk' | head -n 1)"
+          ARM64_APK="$(find android/app/build/outputs/apk/arm64/release -name '*.apk' | head -n 1)"
+          cp "$ARM32_APK" "dist/tmedia-${VERSION}-android-armeabi-v7a.apk"
+          cp "$ARM64_APK" "dist/tmedia-${VERSION}-android-arm64-v8a.apk"
+          ls -lh dist/
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --print-certs "dist/tmedia-${VERSION}-android-armeabi-v7a.apk"
+          "$APKSIGNER" verify --print-certs "dist/tmedia-${VERSION}-android-arm64-v8a.apk"
+          python3 - <<'PY'
+          import zipfile, glob
+          for path in sorted(glob.glob("dist/*.apk")):
+              with zipfile.ZipFile(path) as zf:
+                  libs = {n.split("/")[1] for n in zf.namelist() if n.startswith("lib/") and n.count("/") >= 2}
+              print(path, "-> ABIs:", sorted(libs))
+              if "armeabi-v7a" in path:
+                  assert libs == {"armeabi-v7a"}, f"Expected 32-bit only, got {libs}"
+              if "arm64-v8a" in path:
+                  assert libs == {"arm64-v8a"}, f"Expected 64-bit only, got {libs}"
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tmedia-android-apks
+          path: dist/*.apk
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: [linux-deb, windows-msi, android-apk]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          name: tmedia ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release-assets/*

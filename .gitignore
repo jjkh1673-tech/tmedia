@@ -32,3 +32,13 @@ dist/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Android / Gradle / Packaging intermediates
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.jks
+*.keystore
+*.deb
+!assets/tmedia_*.deb

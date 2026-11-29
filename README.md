@@ -11,13 +11,29 @@
 
 # tmedia
 
-**Telegram media downloader for the terminal — exact original files, zero fuss.**
+**Telegram media, formatted `.md` & universal web downloader — native Android app, Windows `.msi`, Linux `.deb`, and terminal CLI.**
 
-![Python](https://img.shields.io/badge/python-3.8%2B-blue) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20Termux-lightgrey) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/release-v1.5.0-cyan)
+![Python](https://img.shields.io/badge/python-3.8%2B-blue) ![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Windows%20%7C%20Linux%20%7C%20Termux-lightgrey) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/release-v1.5.0-cyan)
 
-[Features](#features) · [Universal Web Downloader](#universal-web-downloader-v15) · [Zero-login setup](#zero-login-setup) · [Deep single-account detection](#deep-single-account-detection-v13) · [Install](#install) · [Usage](#usage) · [CLI](#cli-reference) · [Security](#security--privacy) · [Contributing](#contributing)
+[Direct Downloads](#direct-downloads-zero-command-installers) · [Features](#features) · [Universal Web Downloader](#universal-web-downloader-v15) · [Zero-login setup](#zero-login-setup) · [Install](#install) · [Usage](#usage) · [CLI](#cli-reference) · [Security](#security--privacy)
 
 </div>
+
+---
+
+## Direct Downloads (Zero-Command Installers)
+
+No Termux, no `git clone`, and no `pip` setup required — pick your platform from [`assets/`](assets/README.md) or [GitHub Releases](https://github.com/jjkh1673-tech/tmedia/releases/latest):
+
+| Platform | Format | Architecture / Scope | Direct Download |
+|---|---|---|---|
+| **Android** (Modern phones) | `.apk` *(Native Studio UI, 5 themes, no Termux)* | 64-bit (`arm64-v8a`) | [tmedia-1.5.0-android-arm64-v8a.apk](https://github.com/jjkh1673-tech/tmedia/releases/latest/download/tmedia-1.5.0-android-arm64-v8a.apk) |
+| **Android** (Older 32-bit devices) | `.apk` *(Native Studio UI, 5 themes, no Termux)* | 32-bit (`armeabi-v7a`) | [tmedia-1.5.0-android-armeabi-v7a.apk](https://github.com/jjkh1673-tech/tmedia/releases/latest/download/tmedia-1.5.0-android-armeabi-v7a.apk) |
+| **Windows** | `.msi` *(CLI setup — bundled `tmedia.exe` + `ffmpeg`)* | Windows x64 | [tmedia-1.5.0-windows-x64.msi](https://github.com/jjkh1673-tech/tmedia/releases/latest/download/tmedia-1.5.0-windows-x64.msi) |
+| **Linux** (Ubuntu / Debian / BackBox) | `.deb` *(CLI setup — `tmedia` command)* | All (`all`) | [assets/tmedia_1.5.0_all.deb](assets/tmedia_1.5.0_all.deb) · [Release .deb](https://github.com/jjkh1673-tech/tmedia/releases/latest/download/tmedia_1.5.0_all.deb) |
+
+> Android includes a native Kotlin + Jetpack Compose Studio UI (5 designer themes: *Obsidian Studio*, *Nordic Paper*, *Emerald Console*, *Cinema Noir*, *Amber Atelier*), embedded Python 3.11 + Telethon + `yt-dlp` + FFmpegKit MP3/MP4 muxing, background foreground-service downloads to `Downloads/tmedia/`, Share Sheet receiver, and zero-login `.tar.gz` profile import.
+> Windows (`.msi`) and Linux (`.deb`) install the clean terminal `tmedia` CLI directly onto your `PATH`.
 
 ---
 
@@ -169,7 +185,17 @@ and resolves everything that single account can legitimately reach:
 
 ## Install
 
-### Linux — fresh install (Ubuntu / BackBox / Debian)
+### Debian / Ubuntu / BackBox — `.deb` Package (Recommended)
+
+```bash
+sudo apt install ./assets/tmedia_1.5.0_all.deb
+tmedia --doctor
+tmedia
+```
+
+Installs the CLI into `/opt/tmedia` with an isolated PEP-668 venv, puts `tmedia` on `/usr/bin/tmedia`, adds a terminal desktop entry, and preserves `~/.config/tmedia/{config.json,session.session}`.
+
+### Linux — script fresh install (Ubuntu / BackBox / Debian)
 
 ```bash
 chmod +x install_tmedia.sh
@@ -201,6 +227,8 @@ failure, and is idempotent. **No new login.**
 
 ### Windows
 
+Double-click **[`tmedia-1.5.0-windows-x64.msi`](https://github.com/jjkh1673-tech/tmedia/releases/latest/download/tmedia-1.5.0-windows-x64.msi)** (installs standalone `tmedia.exe` CLI + `ffmpeg` + Start Menu launcher + system `PATH` with no Python install needed), **or** run the PowerShell venv setup:
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\assets\setup_windows.ps1
 # reopen the terminal, then:
@@ -212,7 +240,16 @@ folder to the user `PATH`. `zenity` and `os.pwrite` don't exist on Windows, so
 the terminal file-picker fallback and Telethon's `download_media` path are used
 automatically — no code changes needed.
 
-### Termux (Android)
+### Android — Native App (`.apk`, No Termux Needed)
+
+Install the APK directly for your CPU architecture from [`assets/`](assets/README.md) or [Releases](https://github.com/jjkh1673-tech/tmedia/releases/latest):
+
+- **64-bit (`arm64-v8a`)** — all modern Android devices (2017+)
+- **32-bit (`armeabi-v7a`)** — older / 32-bit Android phones
+
+Features: 5 Studio UI themes (*Obsidian Studio*, *Nordic Paper*, *Emerald Console*, *Cinema Noir*, *Amber Atelier*), Share-Sheet link catching, Telegram MTProto single-account engine + `.tar.gz` profile import, MP4 quality selector & FFmpeg MP3 audio extraction, and direct saving into `Downloads/tmedia/`.
+
+### Termux (Android CLI)
 
 ```bash
 bash assets/setup_termux.sh

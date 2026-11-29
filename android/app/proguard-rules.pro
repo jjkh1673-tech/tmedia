@@ -1,0 +1,4 @@
+-keep class com.chaquo.python.** { *; }
+-dontwarn com.chaquo.python.**
+-keep class com.arthenica.ffmpegkit.** { *; }
+-dontwarn com.arthenica.ffmpegkit.**
