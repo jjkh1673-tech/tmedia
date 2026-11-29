@@ -19,6 +19,7 @@ import com.tmedia.app.model.InspectResult
 import com.tmedia.app.model.MainTab
 import com.tmedia.app.model.TaskState
 import com.tmedia.app.model.TelegramStatus
+import com.tmedia.app.model.TeraBoxFileItem
 import com.tmedia.app.model.VideoQualityOption
 import com.tmedia.app.service.DownloadForegroundService
 import com.tmedia.app.storage.DownloadSaver
@@ -353,6 +354,32 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    fun startTeraBoxDownload(result: InspectResult, file: TeraBoxFileItem, preview: Boolean, mediaMode: String = "mp4") {
+        _ui.update { it.copy(inspectResult = null) }
+        val fmtSpec = if (preview) "preview:${file.fsId}" else file.fsId
+        val label = if (preview) "${file.filename} (30s Preview)" else if (mediaMode == "mp3") "${file.filename} (MP3)" else file.filename
+        enqueueDownload(
+            rawUrl = result.url,
+            title = label,
+            kind = "terabox",
+            mediaMode = mediaMode,
+            qualityHeight = 0,
+            formatId = fmtSpec
+        )
+    }
+
+    fun saveTeraBoxCookie(rawCookie: String, reinspectUrl: String? = null) {
+        viewModelScope.launch {
+            runCatching { PythonBridge.saveTeraBoxCookie(rawCookie) }.onSuccess {
+                refreshTelegramAndDoctor()
+                _ui.update { it.copy(bannerMessage = if (rawCookie.isBlank()) "TeraBox cookie cleared." else "TeraBox cookie saved!") }
+                if (!reinspectUrl.isNullOrBlank()) {
+                    inspectAndHandleUrl(reinspectUrl)
+                }
+            }
+        }
+    }
+
     fun startHtmlCandidate(item: HtmlCandidateItem) {
         _ui.update { it.copy(inspectResult = null) }
         inspectAndHandleUrl(item.url)
@@ -384,13 +411,17 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
                 val res = runCatching { PythonBridge.inspectUrl(u, _ui.value.fetchMode.key) }.getOrNull()
                 if (res != null && res.ok) {
                     val q = res.qualities.firstOrNull()
+                    val tb0 = res.teraboxFiles.firstOrNull()
+                    val fmtId = if (res.kind == "terabox" && tb0 != null) {
+                        if (tb0.hasDlink) tb0.fsId else if (tb0.hasPreview) "preview:${tb0.fsId}" else tb0.fsId
+                    } else (q?.formatId ?: "")
                     enqueueDownload(
                         rawUrl = res.url.ifBlank { u },
                         title = res.title.ifBlank { res.filename.ifBlank { u } },
                         kind = if (res.kind == "html_gallery") "direct_file" else res.kind,
                         mediaMode = if (res.kind == "audio") "mp3" else "mp4",
                         qualityHeight = q?.height ?: 0,
-                        formatId = q?.formatId ?: ""
+                        formatId = fmtId
                     )
                 }
             }
@@ -501,6 +532,7 @@ class TmediaViewModel(application: Application) : AndroidViewModel(application) 
                     val outTemp = File(finalFile.parentFile, "out_${res.filename}")
                     val ffRes = when (res.ffmpegAction) {
                         "mux_mp4" -> FfmpegRunner.muxMp4(finalFile, File(res.audioPath), outTemp)
+                        "remux_mp4" -> FfmpegRunner.remuxMp4(finalFile, outTemp)
                         "to_mp3" -> FfmpegRunner.convertToMp3(finalFile, outTemp)
                         "scale_mp4" -> FfmpegRunner.scaleMp4(finalFile, outTemp, res.scaleHeight)
                         else -> FfmpegRunner.FfmpegResult(true, finalFile)

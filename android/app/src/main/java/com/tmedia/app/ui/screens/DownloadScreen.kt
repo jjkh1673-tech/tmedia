@@ -423,6 +423,13 @@ fun DownloadScreen(
                         onDownloadAlbum = { includeText -> vm.downloadTelegramAlbumAll(inspected, includeText) }
                     )
                 }
+                "terabox" -> {
+                    TeraBoxSheetContent(
+                        result = inspected,
+                        onSaveCookie = { ck -> vm.saveTeraBoxCookie(ck, reinspectUrl = inspected.url) },
+                        onDownloadFile = { file, preview, mode -> vm.startTeraBoxDownload(inspected, file, preview, mode) }
+                    )
+                }
                 "video" -> {
                     VideoPickerSheetContent(
                         result = inspected,
@@ -767,10 +774,139 @@ private fun HtmlGallerySheetContent(
     }
 }
 
+@Composable
+private fun TeraBoxSheetContent(
+    result: InspectResult,
+    onSaveCookie: (String) -> Unit,
+    onDownloadFile: (file: com.tmedia.app.model.TeraBoxFileItem, preview: Boolean, mode: String) -> Unit
+) {
+    val p = LocalStudioPalette.current
+    var cookieInput by remember { mutableStateOf("") }
+    var showCookieBox by remember { mutableStateOf(result.needsCookie) }
+    val files = result.teraboxFiles
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 8.dp)
+            .padding(bottom = 26.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StudioTag(label = "TeraBox • ${files.size} file${if (files.size == 1) "" else "s"}")
+            if (result.site.isNotBlank()) {
+                StudioTag(label = result.site, color = p.inkMuted, softBg = p.surfaceElevated)
+            }
+        }
+
+        if (showCookieBox) {
+            StudioCard {
+                Text("TeraBox 'ndus' Cookie (One-Time Setup)", style = MaterialTheme.typography.titleSmall, color = p.warning, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "TeraBox requires a logged-in 'ndus' cookie for full original file downloads. Saved privately on device.",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = p.inkMuted
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = cookieInput,
+                    onValueChange = { cookieInput = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("Paste ndus=... or cookie value", color = p.inkMuted.copy(alpha = 0.6f)) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = p.accent,
+                        unfocusedBorderColor = p.border,
+                        focusedTextColor = p.ink,
+                        unfocusedTextColor = p.ink
+                    )
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { if (cookieInput.isNotBlank()) onSaveCookie(cookieInput.trim()) },
+                    enabled = cookieInput.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth().height(42.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentOn)
+                ) {
+                    Text("Save Cookie & Unlock Full Download", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().height(if (files.size > 1) 260.dp else 180.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            items(files) { file ->
+                StudioCard(elevated = true) {
+                    Text(
+                        text = file.filename,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = p.ink,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    val durTxt = formatDurationSec(file.durationSec)
+                    Text(
+                        text = listOfNotNull(
+                            formatBytes(file.sizeBytes),
+                            if (durTxt.isNotEmpty()) durTxt else null,
+                            if (file.isVideo) "Video" else "File"
+                        ).joinToString(" • "),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = p.inkMuted
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    if (file.hasDlink) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onDownloadFile(file, false, "mp4") },
+                                modifier = Modifier.weight(1f).height(44.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentOn)
+                            ) { Text("Download Full File", fontWeight = FontWeight.SemiBold) }
+                            if (file.isVideo) {
+                                OutlinedButton(
+                                    onClick = { onDownloadFile(file, false, "mp3") },
+                                    modifier = Modifier.height(44.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, p.border),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = p.accent)
+                                ) { Text("MP3") }
+                            }
+                        }
+                    } else if (file.hasPreview) {
+                        Button(
+                            onClick = { onDownloadFile(file, true, "mp4") },
+                            modifier = Modifier.fillMaxWidth().height(44.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentOn)
+                        ) { Text("Download ${file.previewLabel.ifBlank { "30s Preview (MP4)" }}", fontWeight = FontWeight.SemiBold) }
+                    } else {
+                        Text(
+                            text = "Paste your TeraBox 'ndus' cookie above to download this file.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = p.warning
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun detectUrlHint(raw: String): String? {
     val s = raw.trim().lowercase()
     if (s.isEmpty()) return null
     if (s.startsWith("tg://") || "t.me/" in s || "telegram.me/" in s || "telegram.dog/" in s) return "Telegram Link"
+    if ("terabox" in s || "1024tera" in s || "terafileshare" in s || "teraboxlink" in s || "freeterabox" in s || "nephobox" in s || "mirrobox" in s || "4funbox" in s || "dubox.com" in s) return "TeraBox Share"
     if ("youtube.com" in s || "youtu.be" in s || "tiktok.com" in s || "instagram.com" in s || "facebook.com" in s || "fb.watch" in s) return "Social Video"
     if (Regex("\\.(pdf|zip|rar|7z|apk|docx?|xlsx?|png|jpe?g)(\\?|$)").containsMatchIn(s)) return "Direct File"
     if (Regex("\\.(mp4|mkv|webm|m3u8|mp3|m4a)(\\?|$)").containsMatchIn(s)) return "Stream / Media"

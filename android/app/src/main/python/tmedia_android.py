@@ -459,12 +459,52 @@ def _load_creds_dict() -> Optional[dict]:
     return None
 
 
-def _save_creds_dict(api_id: int, api_hash: str, phone: str) -> None:
+def _read_config_json() -> dict:
+    try:
+        if CONFIG_FILE.is_file():
+            d = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {}
+
+
+def _write_config_json(data: dict) -> None:
     ensure_dirs()
-    CONFIG_FILE.write_text(
-        json.dumps({"api_id": int(api_id), "api_hash": api_hash.strip(), "phone": phone.strip()}, indent=2),
-        encoding="utf-8",
-    )
+    CONFIG_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _save_creds_dict(api_id: int, api_hash: str, phone: str) -> None:
+    data = _read_config_json()
+    data.update({"api_id": int(api_id), "api_hash": api_hash.strip(), "phone": phone.strip()})
+    _write_config_json(data)
+
+
+def _normalize_terabox_cookie(raw: Optional[str]) -> str:
+    val = (raw or "").strip().strip('"').strip("'")
+    if not val:
+        return ""
+    if val.lower().startswith("cookie:"):
+        val = val[7:].strip()
+    if "=" not in val:
+        return "ndus=" + val
+    return val
+
+
+def get_terabox_cookie() -> str:
+    return _normalize_terabox_cookie(_read_config_json().get("terabox_cookie"))
+
+
+def save_terabox_cookie(raw: str) -> str:
+    norm = _normalize_terabox_cookie(raw)
+    data = _read_config_json()
+    if norm:
+        data["terabox_cookie"] = norm
+    else:
+        data.pop("terabox_cookie", None)
+    _write_config_json(data)
+    return json.dumps({"ok": True, "saved": bool(norm)})
 
 
 def _is_valid_session() -> bool:
@@ -1437,9 +1477,13 @@ def _url_ext(url: str, disp: Optional[str] = None) -> str:
     return ".tar.gz" if path.lower().endswith(".tar.gz") else os.path.splitext(path)[1].lower()
 
 
-def probe_http_url(url: str, timeout: int = 16) -> Optional[dict]:
+def probe_http_url(url: str, timeout: int = 16, extra_headers: Optional[dict] = None) -> Optional[dict]:
     opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
     hdrs = {"User-Agent": _WEB_USER_AGENT, "Accept": "*/*", "Connection": "close"}
+    if extra_headers:
+        for hk, hv in extra_headers.items():
+            if hv:
+                hdrs[hk] = hv
 
     def attempt(method: str, extra=None):
         h = dict(hdrs)
@@ -1616,6 +1660,262 @@ def extract_html_media_candidates(base_url: str, html_text: str):
     return out
 
 
+# ---------------------------------------------------------------------------
+# Native TeraBox Engine (all mirrors + dlink + HLS preview fallback)
+# ---------------------------------------------------------------------------
+
+TERABOX_HOSTS = (
+    "terabox.com",
+    "terabox.app",
+    "1024tera.com",
+    "1024terabox.com",
+    "terafileshare.com",
+    "teraboxapp.com",
+    "teraboxlink.com",
+    "terasharelink.com",
+    "freeterabox.com",
+    "nephobox.com",
+    "mirrobox.com",
+    "momerybox.com",
+    "4funbox.com",
+    "dubox.com",
+    "tibibox.com",
+    "teraboxurl.com",
+    "teraboxshare.com",
+)
+_TERABOX_DESKTOP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def is_terabox_url(raw: str) -> bool:
+    text = (raw or "").strip().strip("\"'<>,;")
+    if not text:
+        return False
+    cand = text if "://" in text else "https://" + text.lstrip("/")
+    p = urlparse(cand)
+    h = (p.hostname or "").lower()
+    if any(h == d or h.endswith("." + d) for d in TERABOX_HOSTS):
+        return True
+    return "/sharing/link" in (p.path or "") and "surl=" in (p.query or "")
+
+
+def _tb_extract_surl(url: str) -> tuple:
+    p = urlparse(url)
+    qs = parse_qs(p.query)
+    surl = (qs.get("surl") or [""])[0]
+    pwd = (qs.get("pwd") or [""])[0]
+    if not surl and "/s/" in (p.path or ""):
+        surl = p.path.split("/s/", 1)[1].split("/")[0].split("?")[0]
+    surl = surl.strip()
+    short_p = ("1" + surl) if (surl and not surl.startswith("1")) else surl
+    clean_p = surl[1:] if (surl.startswith("1") and len(surl) > 10) else surl
+    return clean_p, short_p, pwd
+
+
+def _tb_scrape_js_token(html: str) -> str:
+    for pat in (
+        r'fn%28%22([0-9A-Fa-f]{32,})%22%29',
+        r'fn\(["\']([0-9A-Fa-f]{32,})["\']\)',
+        r'jsToken["\']?\s*[:=]\s*["\']([0-9A-Fa-f]{32,})["\']',
+    ):
+        m = re.search(pat, html or "")
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _tb_err_msg(errno, fallback: str = "") -> str:
+    table = {
+        -1: "TeraBox share link not found or deleted (errno=-1).",
+        -3: "TeraBox share link expired, removed by sharer, or contains 0 files (errno=-3).",
+        -6: "TeraBox rejected session verification; refresh your 'ndus' cookie (errno=-6).",
+        -9: "TeraBox share is password-protected (add ?pwd=... to the link).",
+        105: "TeraBox share link expired or unavailable (errno=105).",
+        2: "TeraBox requires a logged-in 'ndus' cookie for full original file downloads (errno=2).",
+        400210: "TeraBox requires an 'ndus' cookie to pass verify_v2 (errno=400210).",
+        400310: "TeraBox requires an 'ndus' cookie to unlock direct downloads (errno=400310).",
+    }
+    try:
+        c = int(errno)
+        if c in table:
+            return table[c]
+    except Exception:
+        pass
+    return fallback or "TeraBox returned error {0}.".format(errno)
+
+
+def _tb_resolve_share(raw_url: str, cookie_str: str = "") -> dict:
+    jar = http.cookiejar.CookieJar()
+    opener = build_opener(HTTPCookieProcessor(jar))
+
+    def req_open(u: str, data: Optional[bytes] = None, extra: Optional[dict] = None):
+        hdrs = {
+            "User-Agent": _TERABOX_DESKTOP_UA,
+            "Accept": "text/html,application/json,text/plain,*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        if cookie_str:
+            jar_kv = "; ".join("{0}={1}".format(c.name, c.value) for c in jar if c.name != "ndus")
+            hdrs["Cookie"] = (cookie_str + ("; " + jar_kv if jar_kv else ""))
+        if extra:
+            hdrs.update(extra)
+        return opener.open(Request(u, data=data, headers=hdrs, method="POST" if data is not None else "GET"), timeout=20)
+
+    with req_open(raw_url) as r:
+        final_u = r.geturl() or raw_url
+        html = r.read(3 * 1024 * 1024).decode("utf-8", errors="replace")
+
+    p_fin = urlparse(final_u)
+    scheme = p_fin.scheme or "https"
+    r_host = p_fin.netloc or urlparse(raw_url).netloc
+    surl, short_p, pwd = _tb_extract_surl(final_u)
+    if not surl:
+        surl, short_p, pwd2 = _tb_extract_surl(raw_url)
+        pwd = pwd or pwd2
+    if not surl:
+        raise TMediaError("Could not extract TeraBox share ID from URL.")
+
+    js_token = _tb_scrape_js_token(html)
+    hosts = []
+    for h in (r_host, "www.1024tera.com", "www.terabox.app", "www.terabox.com"):
+        if h and h not in hosts:
+            hosts.append(h)
+
+    info_data = None
+    api_host = r_host
+    last_err = None
+    for chost in hosts:
+        root_u = "{0}://{1}".format(scheme, chost)
+        if pwd:
+            try:
+                vq = urlencode({"app_id": "250528", "web": "1", "channel": "dubox", "clienttype": "0", "surl": surl, "pwd": pwd})
+                with req_open("{0}/share/verify?{1}".format(root_u, vq), data=urlencode({"pwd": pwd}).encode("utf-8"), extra={"Referer": final_u}) as vr:
+                    _ = vr.read()
+            except Exception:
+                pass
+        iq = urlencode({
+            "app_id": "250528", "web": "1", "channel": "dubox", "clienttype": "0",
+            "shorturl": short_p or ("1" + surl), "root": "1",
+            **({"jsToken": js_token} if js_token else {}),
+        })
+        try:
+            with req_open("{0}/api/shorturlinfo?{1}".format(root_u, iq), extra={"Referer": final_u}) as ir:
+                d = json.loads(ir.read().decode("utf-8", errors="replace"))
+            errno = d.get("errno")
+            if errno == 0 and (d.get("list") or []):
+                info_data = d
+                api_host = chost
+                break
+            if errno in (-3, -1, 105, -9):
+                last_err = errno
+                if chost == r_host:
+                    break
+            elif d.get("shareid") and d.get("uk"):
+                slq = urlencode({"app_id": "250528", "web": "1", "channel": "dubox", "clienttype": "0", "shorturl": surl, "root": "1", "num": "200", **({"jsToken": js_token} if js_token else {})})
+                with req_open("{0}/share/list?{1}".format(root_u, slq), extra={"Referer": final_u}) as sr:
+                    sd = json.loads(sr.read().decode("utf-8", errors="replace"))
+                if sd.get("errno") == 0 and (sd.get("list") or []):
+                    d["list"] = sd["list"]
+                    info_data = d
+                    api_host = chost
+                    break
+            last_err = errno
+        except Exception as exc:
+            last_err = str(exc)
+
+    if info_data is None:
+        raise TMediaError(_tb_err_msg(last_err))
+
+    shareid = str(info_data.get("shareid") or "")
+    uk = str(info_data.get("uk") or "")
+    sign = str(info_data.get("sign") or "")
+    ts = str(info_data.get("timestamp") or "")
+    randsk = unquote(str(info_data.get("randsk") or ""))
+    root_u = "{0}://{1}".format(scheme, api_host)
+    files = []
+    q_items = [(x, 0) for x in (info_data.get("list") or [])]
+    while q_items and len(files) < 200:
+        entry, lvl = q_items.pop(0)
+        is_dir = str(entry.get("isdir") or "0") == "1"
+        if is_dir and lvl < 5:
+            dp = str(entry.get("path") or "")
+            if dp:
+                dlq = urlencode({"app_id": "250528", "web": "1", "channel": "dubox", "clienttype": "0", "shorturl": surl, "dir": dp, "root": "0", "page": "1", "num": "200", "shareid": shareid, "uk": uk, "sign": sign, "timestamp": ts, **({"jsToken": js_token} if js_token else {})})
+                try:
+                    with req_open("{0}/share/list?{1}".format(root_u, dlq), extra={"Referer": final_u}) as sr:
+                        sd = json.loads(sr.read().decode("utf-8", errors="replace"))
+                    for ch in (sd.get("list") or []):
+                        q_items.append((ch, lvl + 1))
+                except Exception:
+                    pass
+            continue
+        if not is_dir:
+            files.append(entry)
+
+    if not files:
+        raise TMediaError("TeraBox share contains 0 downloadable files.")
+
+    ck_hdr = "; ".join("{0}={1}".format(c.name, c.value) for c in jar)
+    if cookie_str and "ndus=" not in ck_hdr:
+        ck_hdr = (cookie_str + ("; " + ck_hdr if ck_hdr else "")).strip("; ")
+
+    return {
+        "scheme": scheme, "api_host": api_host, "final_url": final_u, "surl": surl,
+        "shareid": shareid, "uk": uk, "sign": sign, "timestamp": ts, "randsk": randsk,
+        "js_token": js_token, "cookie_hdr": ck_hdr, "req_open": req_open, "files": files,
+    }
+
+
+def _tb_mint_dlink(share: dict, fentry: dict) -> tuple:
+    dl = str(fentry.get("dlink") or "").strip()
+    if dl:
+        return dl, 0
+    root_u = "{0}://{1}".format(share["scheme"], share["api_host"])
+    fs_id = str(fentry.get("fs_id") or "")
+    q = urlencode({
+        "app_id": "250528", "web": "1", "channel": "dubox", "clienttype": "0",
+        "jsToken": share.get("js_token") or "", "shareid": share["shareid"], "uk": share["uk"],
+        "primaryid": share["shareid"], "sign": share["sign"], "timestamp": share["timestamp"],
+        "fid_list": "[{0}]".format(fs_id), "extra": json.dumps({"sekey": share.get("randsk") or ""}),
+    })
+    try:
+        with share["req_open"]("{0}/share/download?{1}".format(root_u, q), extra={"Referer": share["final_url"], "X-Requested-With": "XMLHttpRequest"}) as r:
+            dres = json.loads(r.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return "", str(exc)
+    lst = dres.get("list") or []
+    if lst and isinstance(lst[0], dict) and lst[0].get("dlink"):
+        return str(lst[0]["dlink"]), 0
+    if dres.get("dlink"):
+        return str(dres["dlink"]), 0
+    return "", dres.get("errno")
+
+
+def _tb_probe_streaming(share: dict, fentry: dict) -> list:
+    fn = str(fentry.get("server_filename") or "")
+    if str(fentry.get("category") or "") != "1" and _url_ext(fn) not in _VIDEO_EXTS:
+        return []
+    root_u = "{0}://{1}".format(share["scheme"], share["api_host"])
+    fs_id = str(fentry.get("fs_id") or "")
+    out = []
+    for stype, h in (("M3U8_AUTO_1080", 1080), ("M3U8_AUTO_720", 720), ("M3U8_AUTO_480", 480), ("M3U8_AUTO_360", 360)):
+        stq = urlencode({
+            "app_id": "250528", "web": "1", "channel": "dubox", "clienttype": "0",
+            "jsToken": share.get("js_token") or "", "uk": share["uk"], "shareid": share["shareid"],
+            "type": stype, "fid": fs_id, "sign": share["sign"], "timestamp": share["timestamp"],
+        })
+        try:
+            with share["req_open"]("{0}/share/streaming?{1}".format(root_u, stq), extra={"Referer": share["final_url"]}) as sr:
+                txt = sr.read(512 * 1024).decode("utf-8", errors="replace")
+            if "#EXTM3U" in txt and any(ln.strip().startswith("http") for ln in txt.splitlines()):
+                out.append({"label": "{0}p Preview (30s)".format(h), "height": h, "stype": stype, "m3u8": txt})
+        except Exception:
+            continue
+    return out
+
+
 class _SilentLogger:
     def debug(self, m): pass
     def info(self, m): pass
@@ -1786,7 +2086,46 @@ def inspect_url(raw_url: str, mode_hint: str = "auto") -> str:
             return json.dumps(asyncio.run(_inspect_tg()))
 
         url = normalize_web_url(raw)
+        if is_terabox_url(url):
+            ck = get_terabox_cookie()
+            share = _tb_resolve_share(url, cookie_str=ck)
+            files_out = []
+            for fe in share["files"]:
+                fn = safe_filename(str(fe.get("server_filename") or "terabox_file"))
+                sz = int(fe.get("size") or 0) or None
+                is_vid = str(fe.get("category") or "") == "1" or _url_ext(fn) in _VIDEO_EXTS
+                dlink, dl_err = _tb_mint_dlink(share, fe)
+                streams = _tb_probe_streaming(share, fe) if (not dlink and is_vid) else []
+                files_out.append({
+                    "fs_id": str(fe.get("fs_id") or ""),
+                    "filename": fn,
+                    "size_bytes": sz,
+                    "is_video": is_vid,
+                    "duration": int(fe.get("duration") or 0),
+                    "has_dlink": bool(dlink),
+                    "has_preview": bool(streams),
+                    "preview_label": streams[0]["label"] if streams else "",
+                })
+            f0 = files_out[0]
+            return json.dumps({
+                "ok": True,
+                "kind": "terabox",
+                "url": raw,
+                "title": f0["filename"],
+                "filename": f0["filename"],
+                "site": share["api_host"],
+                "duration": f0["duration"],
+                "size_bytes": f0["size_bytes"],
+                "has_video": f0["is_video"],
+                "has_audio": f0["is_video"],
+                "needs_cookie": not f0["has_dlink"],
+                "has_preview": f0["has_preview"],
+                "terabox_files": files_out,
+            })
+
         probe = probe_http_url(url)
+        if probe and is_terabox_url(probe["final_url"]):
+            return inspect_url(probe["final_url"], mode_hint=mode_hint)
         if _is_direct_file_probe(probe, url):
             return json.dumps({
                 "ok": True,
@@ -1879,6 +2218,7 @@ def _http_stream_resume(
     emit_cb,
     cancel_cb,
     flush_cb,
+    extra_headers: Optional[dict] = None,
 ) -> tuple:
     """Download HTTP(S) URL with Range byte-resume and periodic progress persistence."""
     resume_from = dest_path.stat().st_size if dest_path.is_file() else 0
@@ -1888,6 +2228,10 @@ def _http_stream_resume(
 
     opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
     headers = {"User-Agent": _WEB_USER_AGENT, "Accept": "*/*", "Connection": "close"}
+    if extra_headers:
+        for hk, hv in extra_headers.items():
+            if hv:
+                headers[hk] = hv
     if resume_from > 0:
         headers["Range"] = "bytes={0}-".format(resume_from)
     req = Request(final_url, headers=headers, method="GET")
@@ -1899,7 +2243,12 @@ def _http_stream_resume(
             if "/" in cr and cr.rsplit("/", 1)[1].strip().isdigit() and int(cr.rsplit("/", 1)[1].strip()) == resume_from:
                 return resume_from, resume_from
             resume_from = 0
-            resp = opener.open(Request(final_url, headers={"User-Agent": _WEB_USER_AGENT}, method="GET"), timeout=30)
+            r_hdrs = {"User-Agent": _WEB_USER_AGENT}
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    if hv:
+                        r_hdrs[hk] = hv
+            resp = opener.open(Request(final_url, headers=r_hdrs, method="GET"), timeout=30)
         else:
             raise
 
@@ -2163,6 +2512,82 @@ def execute_download(
             return json.dumps(asyncio.run(_tg_dl()))
 
         url = normalize_web_url(raw_url)
+        if kind == "terabox" or is_terabox_url(url):
+            ck = get_terabox_cookie()
+            share = _tb_resolve_share(url, cookie_str=ck)
+            want_fs = format_id.replace("preview:", "").strip() if format_id else ""
+            fentry = next((f for f in share["files"] if str(f.get("fs_id")) == want_fs), share["files"][0])
+            fname = safe_filename(str(fentry.get("server_filename") or "terabox_file"))
+            sz_tot = int(fentry.get("size") or 0) or None
+            is_vid = str(fentry.get("category") or "") == "1" or _url_ext(fname) in _VIDEO_EXTS
+            persist_state(tot_b=sz_tot, title_override=fname, force=True, sparse_flag=False)
+
+            is_preview_req = format_id.startswith("preview")
+            dlink, dl_err = ("", None) if is_preview_req else _tb_mint_dlink(share, fentry)
+            if dlink:
+                cdn_hdrs = {
+                    "User-Agent": _TERABOX_DESKTOP_UA,
+                    "Referer": share["final_url"],
+                    "Cookie": share.get("cookie_hdr") or ck or "",
+                }
+                cdn_probe = probe_http_url(dlink, extra_headers=cdn_hdrs)
+                dl_url = cdn_probe["final_url"] if cdn_probe else dlink
+                tot_hint = (cdn_probe["content_length"] if (cdn_probe and cdn_probe.get("content_length")) else sz_tot)
+                out_p = job_dir / fname
+                rec_b, tot_b = _http_stream_resume(
+                    dl_url, out_p, tot_hint, emit, cancelled,
+                    lambda d, t, force=False: persist_state(done_b=d, tot_b=t, force=force, sparse_flag=False),
+                    extra_headers=cdn_hdrs,
+                )
+                want_mp3 = (media_mode == "mp3" and is_vid and not fname.lower().endswith(".mp3"))
+                target_name = (os.path.splitext(fname)[0] + ".mp3") if want_mp3 else fname
+                persist_state(done_b=rec_b, tot_b=tot_b or rec_b, reason="Ready to save", force=True)
+                return json.dumps({
+                    "ok": True,
+                    "job_id": job_id,
+                    "file_path": str(out_p),
+                    "filename": target_name,
+                    "mime_type": "audio/mpeg" if want_mp3 else ("video/mp4" if is_vid else "application/octet-stream"),
+                    "ffmpeg_action": "to_mp3" if want_mp3 else "none",
+                })
+
+            if is_preview_req and is_vid:
+                streams = _tb_probe_streaming(share, fentry)
+                if not streams:
+                    raise TMediaError("No TeraBox video preview stream available for this file.")
+                seg_urls = [ln.strip() for ln in streams[0]["m3u8"].splitlines() if ln.strip().startswith(("http://", "https://"))]
+                if not seg_urls:
+                    raise TMediaError("TeraBox preview playlist contained 0 segments.")
+                stem = os.path.splitext(fname)[0]
+                ts_path = job_dir / (stem + "_preview.ts")
+                rec_b = 0
+                t0 = time.monotonic()
+                for su in seg_urls:
+                    with share["req_open"](su, extra={"Referer": share["final_url"]}) as sr:
+                        with open(ts_path, "ab") as fh:
+                            while True:
+                                if cancelled():
+                                    raise TMediaError("Download cancelled.")
+                                ch = sr.read(65536)
+                                if not ch:
+                                    break
+                                fh.write(ch)
+                                rec_b += len(ch)
+                                emit("Preview stream", rec_b, 0, rec_b / max(0.05, time.monotonic() - t0))
+                want_mp3 = (media_mode == "mp3")
+                target_name = safe_filename(stem + " (preview)" + (".mp3" if want_mp3 else ".mp4"))
+                persist_state(done_b=rec_b, tot_b=rec_b, reason="Ready to save", force=True)
+                return json.dumps({
+                    "ok": True,
+                    "job_id": job_id,
+                    "file_path": str(ts_path),
+                    "filename": target_name,
+                    "mime_type": "audio/mpeg" if want_mp3 else "video/mp4",
+                    "ffmpeg_action": "to_mp3" if want_mp3 else "remux_mp4",
+                })
+
+            raise TMediaError(_tb_err_msg(dl_err))
+
         probe = probe_http_url(url)
         if kind in {"direct_file", "audio"} or (probe and (_is_direct_file_probe(probe, url) or _is_audio_probe(probe, url))):
             p = probe or {"final_url": url, "content_type": "application/octet-stream", "content_length": None, "disposition_name": None}
@@ -2373,4 +2798,5 @@ def doctor_info() -> str:
         "yt_dlp": yt_ver,
         "config_dir": str(CONFIG_DIR),
         "session_valid": _is_valid_session(),
+        "terabox_cookie_set": bool(get_terabox_cookie()),
     })

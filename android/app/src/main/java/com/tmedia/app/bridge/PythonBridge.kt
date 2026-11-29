@@ -8,6 +8,7 @@ import com.tmedia.app.model.IncompleteItem
 import com.tmedia.app.model.InspectResult
 import com.tmedia.app.model.TelegramAlbumItem
 import com.tmedia.app.model.TelegramStatus
+import com.tmedia.app.model.TeraBoxFileItem
 import com.tmedia.app.model.VideoQualityOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -121,6 +122,25 @@ object PythonBridge {
                 )
             }
         }
+        val tbFiles = mutableListOf<TeraBoxFileItem>()
+        val tbArr = j.optJSONArray("terabox_files")
+        if (tbArr != null) {
+            for (i in 0 until tbArr.length()) {
+                val o = tbArr.getJSONObject(i)
+                tbFiles.add(
+                    TeraBoxFileItem(
+                        fsId = o.optString("fs_id"),
+                        filename = o.optString("filename"),
+                        sizeBytes = if (o.isNull("size_bytes")) null else o.optLong("size_bytes"),
+                        isVideo = o.optBoolean("is_video"),
+                        durationSec = o.optInt("duration"),
+                        hasDlink = o.optBoolean("has_dlink"),
+                        hasPreview = o.optBoolean("has_preview"),
+                        previewLabel = o.optString("preview_label")
+                    )
+                )
+            }
+        }
         InspectResult(
             ok = true,
             kind = j.optString("kind"),
@@ -136,9 +156,12 @@ object PythonBridge {
             hasText = j.optBoolean("has_text"),
             hasVideo = j.optBoolean("has_video"),
             hasAudio = j.optBoolean("has_audio"),
+            needsCookie = j.optBoolean("needs_cookie"),
+            hasPreview = j.optBoolean("has_preview"),
             qualities = quals,
             htmlItems = htmlItems,
-            albumItems = albumItems
+            albumItems = albumItems,
+            teraboxFiles = tbFiles
         )
     }
 
@@ -225,6 +248,15 @@ object PythonBridge {
         module().callAttr("clear_all_incomplete")
     }
 
+    suspend fun saveTeraBoxCookie(cookie: String): Boolean = withContext(Dispatchers.IO) {
+        val j = JSONObject(module().callAttr("save_terabox_cookie", cookie).toString())
+        j.optBoolean("ok")
+    }
+
+    suspend fun getTeraBoxCookie(): String = withContext(Dispatchers.IO) {
+        module().callAttr("get_terabox_cookie").toString()
+    }
+
     suspend fun doctorInfo(): DoctorStats = withContext(Dispatchers.IO) {
         val j = JSONObject(module().callAttr("doctor_info").toString())
         DoctorStats(
@@ -232,7 +264,8 @@ object PythonBridge {
             pythonVersion = j.optString("python", "3.11"),
             telethonVersion = j.optString("telethon", "-"),
             ytDlpVersion = j.optString("yt_dlp", "-"),
-            sessionValid = j.optBoolean("session_valid", false)
+            sessionValid = j.optBoolean("session_valid", false),
+            teraboxCookieSet = j.optBoolean("terabox_cookie_set", false)
         )
     }
 }

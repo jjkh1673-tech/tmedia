@@ -24,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -1052,4 +1053,222 @@ finally:
     inc_srv.shutdown()
     inc_srv.server_close()
 
-print("\n*** V1.5.0 FULL REGRESSION + UNIVERSAL WEB DOWNLOADER SUITE PASSED ***")
+# ---------------------------------------------------------------------------
+print("H) Native TeraBox & Mirror Engine (expired shares, folder recursion, ndus dlink + Range resume, HLS preview)")
+
+for tb_host in (
+    "https://terafileshare.com/s/1XCW5wZ5yNuXQiva7GGMKiw",
+    "https://1024terabox.com/s/1O2yRZEFF7C2mRnQI5R6zyg",
+    "https://www.1024tera.com/sharing/link?surl=O2yRZEFF7C2mRnQI5R6zyg",
+    "https://www.terabox.app/s/1AbCdEfGh",
+    "https://freeterabox.com/s/1XyZ",
+):
+    ok(m.is_terabox_url(tb_host), f"detects TeraBox host: {tb_host}")
+ok(not m.is_terabox_url("https://youtu.be/dQw4w9WgXcQ"), "non-TeraBox URL stays False")
+
+TB_FULL_BYTES = b"TB_FULL_MP4_" * 30_000  # 360,000 bytes
+TB_SEG1 = b"\x47\x40\x11\x10" + b"S1" * 200
+TB_SEG2 = b"\x47\x40\x11\x10" + b"S2" * 200
+tb_drop_once = {"drop": True}
+tb_range_seen = []
+
+
+class MockTeraBoxHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_json(self, obj):
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_HEAD(self):
+        if self.path.startswith("/cdn/bd_ex_bf.mp4"):
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(len(TB_FULL_BYTES)))
+            self.end_headers()
+            return
+        self.send_response(405)
+        self.end_headers()
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        base_url = f"http://127.0.0.1:{self.server.server_port}"
+
+        if parsed.path == "/sharing/link":
+            tok = "AABBCCDD" * 8
+            html = f'<html><script>decodeURIComponent("jsToken%20%3D%20a%7D%3Bfn%28%22{tok}%22%29")</script></html>'.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if parsed.path == "/api/shorturlinfo":
+            surl = (qs.get("shorturl") or [""])[0]
+            if "EXPIRED" in surl:
+                return self._send_json({"errno": -3, "fcount": 0, "list": [], "shareid": 1, "uk": 2})
+            return self._send_json({
+                "errno": 0, "shareid": 34705058808, "uk": 4398831130259,
+                "sign": "testsig", "timestamp": 1796000000, "randsk": "rk%3D",
+                "list": [
+                    {"fs_id": "111", "server_filename": "FolderA", "path": "/FolderA", "isdir": "1", "size": "0"},
+                ],
+            })
+
+        if parsed.path == "/share/list":
+            return self._send_json({
+                "errno": 0,
+                "list": [
+                    {"fs_id": "200457999779179", "server_filename": "BD Ex BF.mp4", "size": str(len(TB_FULL_BYTES)), "isdir": "0", "category": "1", "duration": 464, "width": 360, "height": 480},
+                ],
+            })
+
+        if parsed.path == "/share/download":
+            ck = self.headers.get("Cookie") or ""
+            if "ndus=VALID_TB_COOKIE" not in ck:
+                return self._send_json({"errno": 2, "errmsg": "login required"})
+            return self._send_json({
+                "errno": 0,
+                "list": [{"fs_id": "200457999779179", "dlink": f"{base_url}/cdn/bd_ex_bf.mp4"}],
+            })
+
+        if parsed.path == "/share/streaming":
+            if (qs.get("type") or [""])[0] == "M3U8_AUTO_480":
+                pl = f"#EXTM3U\n#EXTINF:10,\n{base_url}/seg/1.ts\n#EXTINF:10,\n{base_url}/seg/2.ts\n#EXT-X-ENDLIST\n".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-mpegURL")
+                self.send_header("Content-Length", str(len(pl)))
+                self.end_headers()
+                self.wfile.write(pl)
+                return
+            return self._send_json({"errno": 130})
+
+        if parsed.path == "/seg/1.ts":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(TB_SEG1)))
+            self.end_headers()
+            self.wfile.write(TB_SEG1)
+            return
+
+        if parsed.path == "/seg/2.ts":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(TB_SEG2)))
+            self.end_headers()
+            self.wfile.write(TB_SEG2)
+            return
+
+        if parsed.path == "/cdn/bd_ex_bf.mp4":
+            ck = self.headers.get("Cookie") or ""
+            if "ndus=VALID_TB_COOKIE" not in ck:
+                self.send_response(403)
+                self.end_headers()
+                return
+            rng = self.headers.get("Range") or ""
+            if rng.startswith("bytes="):
+                tb_range_seen.append(rng)
+                s_str = rng[6:].split("-", 1)[0]
+                start = int(s_str) if s_str else 0
+                chunk = TB_FULL_BYTES[start:]
+                self.send_response(206)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{len(TB_FULL_BYTES)-1}/{len(TB_FULL_BYTES)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(TB_FULL_BYTES)))
+            self.end_headers()
+            if tb_drop_once["drop"]:
+                tb_drop_once["drop"] = False
+                self.wfile.write(TB_FULL_BYTES[:120_000])
+                self.wfile.flush()
+                return
+            self.wfile.write(TB_FULL_BYTES)
+            return
+
+
+tb_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockTeraBoxHandler)
+tb_base = f"http://127.0.0.1:{tb_srv.server_port}"
+threading.Thread(target=tb_srv.serve_forever, daemon=True).start()
+
+tb_cfg = WORK / "tb-cfg"
+tb_cfg.mkdir(exist_ok=True)
+old_cfg_tb = (m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE)
+m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE = tb_cfg, tb_cfg / "config.json", tb_cfg / "session.session"
+(DOWNLOADS / "BD Ex BF.mp4").unlink(missing_ok=True)
+(DOWNLOADS / "BD Ex BF (preview).ts").unlink(missing_ok=True)
+(DOWNLOADS / "BD Ex BF (preview).mp4").unlink(missing_ok=True)
+
+try:
+    # 1. Expired TeraBox share returns clean errno=-3 diagnostic (never yt-dlp Unsupported URL)
+    try:
+        run(m.web_download_once(f"{tb_base}/sharing/link?surl=EXPIRED999", opts(interactive=False), Reporter()))
+        raise AssertionError("expected expired TeraBox error")
+    except m.TMediaError as exc:
+        ok("expired" in str(exc).lower() and "-3" in str(exc) and "unsupported url" not in str(exc).lower(),
+           "expired TeraBox share produces crisp diagnostic without yt-dlp fallback error")
+
+    # 2. Anonymous preview stream without cookie works cleanly via --terabox-preview
+    pv_opts = m.dataclass_replace(opts(interactive=False, media_choice="mp4"), terabox_preview=True)
+    ok(run(m.web_download_once(f"{tb_base}/sharing/link?surl=LIVE999", pv_opts, Reporter())) == "downloaded",
+       "TeraBox anonymous HLS preview downloads cleanly without cookie")
+    pv_files = [p for p in DOWNLOADS.iterdir() if p.name.startswith("BD Ex BF (preview)")]
+    ok(bool(pv_files), "TeraBox preview saved output file")
+    for p in pv_files:
+        p.unlink(missing_ok=True)
+
+    # 3. Saving ndus cookie (preserving existing config keys!) + full resumable download after mid-stream drop
+    m.save_credentials(m.Credentials(12345, "a" * 32, "+8801000000000"))
+    m.save_terabox_cookie("VALID_TB_COOKIE")
+    ok(m.load_terabox_cookie() == "ndus=VALID_TB_COOKIE", "normalized & persisted TeraBox ndus cookie")
+    ok(m.discover_credentials()[0].api_id == 12345, "saving TeraBox cookie preserved Telegram API credentials")
+
+    full_opts = opts(interactive=False, media_choice="mp4", quality="best")
+    r_tb1 = run(m.process_web_link(f"{tb_base}/sharing/link?surl=LIVE999", full_opts, Reporter()))
+    ok(r_tb1 == "failed", "truncated TeraBox CDN stream fails cleanly and records incomplete item")
+    tb_inc = m.load_incomplete_items()
+    ok(len(tb_inc) == 1 and tb_inc[0]["downloaded_bytes"] == 120_000 and tb_inc[0]["kind"] == "terabox_http",
+       "TeraBox interruption saved exact 120KB progress & terabox_http metadata")
+
+    run(m.resume_all_incomplete(full_opts))
+    ok(any(r == "bytes=120000-" for r in tb_range_seen), f"TeraBox resume re-minted dlink & sent Range bytes=120000- ({tb_range_seen})")
+    ok((DOWNLOADS / "BD Ex BF.mp4").read_bytes() == TB_FULL_BYTES, "resumed TeraBox MP4 is 100% byte-identical")
+    ok(m.load_incomplete_items() == [], "resumed TeraBox item auto-removed from incomplete.json")
+
+    # 4. Android tmedia_android.py TeraBox parity (inspect + save cookie + download + resume)
+    import tmedia_android as ta2
+    and_tb = WORK / "and-tb"
+    and_tb.mkdir(exist_ok=True)
+    ta2.HOME_DIR = and_tb
+    ta2.CONFIG_DIR = and_tb / ".config" / "tmedia"
+    ta2.CONFIG_FILE = ta2.CONFIG_DIR / "config.json"
+    ta2.SESSION_FILE = ta2.CONFIG_DIR / "session.session"
+    ta2.INCOMPLETE_FILE = ta2.CONFIG_DIR / "incomplete.json"
+    ta2.STAGING_DIR = and_tb / "staging"
+
+    insp_nocookie = json.loads(ta2.inspect_url(f"{tb_base}/sharing/link?surl=LIVE999", "auto"))
+    ok(insp_nocookie["ok"] and insp_nocookie["kind"] == "terabox" and insp_nocookie["needs_cookie"] and insp_nocookie["has_preview"],
+       "Android inspect_url detects TeraBox folder file, needs_cookie & preview availability")
+    ta2.save_terabox_cookie("VALID_TB_COOKIE")
+    insp_cookie = json.loads(ta2.inspect_url(f"{tb_base}/sharing/link?surl=LIVE999", "auto"))
+    ok(insp_cookie["ok"] and not insp_cookie["needs_cookie"] and insp_cookie["terabox_files"][0]["has_dlink"],
+       "Android inspect_url unlocks full TeraBox dlink once ndus cookie is saved")
+    dl_and_tb = json.loads(ta2.execute_download(f"{tb_base}/sharing/link?surl=LIVE999", "terabox", format_id="200457999779179"))
+    ok(dl_and_tb["ok"] and Path(dl_and_tb["file_path"]).read_bytes() == TB_FULL_BYTES,
+       "Android execute_download downloads full TeraBox file byte-for-byte")
+    ta2.remove_incomplete(dl_and_tb["job_id"], delete_files=True)
+finally:
+    m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE = old_cfg_tb
+    tb_srv.shutdown()
+    tb_srv.server_close()
+
+print("\n*** V1.5.0 FULL REGRESSION + UNIVERSAL WEB + TERABOX + INCOMPLETE RESUME PASSED ***")

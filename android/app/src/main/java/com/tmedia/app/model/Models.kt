@@ -48,6 +48,17 @@ data class TelegramAlbumItem(
     val mimeType: String
 )
 
+data class TeraBoxFileItem(
+    val fsId: String,
+    val filename: String,
+    val sizeBytes: Long?,
+    val isVideo: Boolean,
+    val durationSec: Int,
+    val hasDlink: Boolean,
+    val hasPreview: Boolean,
+    val previewLabel: String = ""
+)
+
 data class InspectResult(
     val ok: Boolean,
     val error: String? = null,
@@ -64,9 +75,12 @@ data class InspectResult(
     val hasText: Boolean = false,
     val hasVideo: Boolean = false,
     val hasAudio: Boolean = false,
+    val needsCookie: Boolean = false,
+    val hasPreview: Boolean = false,
     val qualities: List<VideoQualityOption> = emptyList(),
     val htmlItems: List<HtmlCandidateItem> = emptyList(),
-    val albumItems: List<TelegramAlbumItem> = emptyList()
+    val albumItems: List<TelegramAlbumItem> = emptyList(),
+    val teraboxFiles: List<TeraBoxFileItem> = emptyList()
 )
 
 enum class TaskState {
@@ -117,7 +131,8 @@ data class DoctorStats(
     val pythonVersion: String = "3.11",
     val telethonVersion: String = "-",
     val ytDlpVersion: String = "-",
-    val sessionValid: Boolean = false
+    val sessionValid: Boolean = false,
+    val teraboxCookieSet: Boolean = false
 )
 
 data class IncompleteItem(

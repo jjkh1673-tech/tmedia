@@ -25,6 +25,13 @@ All notable changes to tmedia are documented here. Format follows
   `fetch_html_candidates`)**: parses `<video>`, `<audio>`, `<source>`,
   `og:video` / `twitter:player:stream`, `.m3u8` / `.mpd`, inline JSON URLs, and
   `.pdf` / `.zip` links on general websites (including downloader/embed pages).
+- **Native TeraBox & Mirror Share Engine (`CLI` + `Android`)**: resolves
+  `terafileshare.com`, `1024terabox.com`, `1024tera.com`, `terabox.app`,
+  `terabox.com`, `freeterabox.com`, and 10+ mirror domains natively via
+  `jsToken` + `/api/shorturlinfo` + `/share/list` (recursing multi-file folders),
+  cleanly reports expired/removed shares (`errno=-3`), supports one-time saved
+  `ndus` cookies (`--terabox-cookie` / Android UI) for full HTTP `Range`-resumable
+  downloads, and offers a zero-login HLS video preview fallback (`--terabox-preview`).
 - **Crash-safe Incomplete Downloads & Byte-Level Resume (`CLI` + `Android`)**:
   persists interrupted downloads in `incomplete.json` (mode `0600`) with exact
   local date/time (`YYYY-MM-DD HH:MM:SS`), downloaded vs. remaining byte counts,

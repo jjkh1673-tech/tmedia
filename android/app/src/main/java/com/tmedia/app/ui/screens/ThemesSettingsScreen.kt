@@ -22,13 +22,22 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -181,12 +190,67 @@ fun ThemesSettingsScreen(
             }
         }
 
+        SectionHeader("TeraBox Account Cookie (Optional)")
+        var tbCookieInput by remember { mutableStateOf("") }
+        StudioCard {
+            Text(
+                text = if (ui.doctor.teraboxCookieSet) "TeraBox Cookie: Configured (Saved)" else "TeraBox Cookie: Not Set",
+                style = MaterialTheme.typography.titleMedium,
+                color = if (ui.doctor.teraboxCookieSet) p.success else p.ink
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Paste your TeraBox 'ndus' cookie once to unlock full original downloads across terabox / 1024tera / terafileshare links.",
+                style = MaterialTheme.typography.labelMedium,
+                color = p.inkMuted
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = tbCookieInput,
+                onValueChange = { tbCookieInput = it },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text("ndus=...", color = p.inkMuted.copy(alpha = 0.6f)) },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = p.accent,
+                    unfocusedBorderColor = p.border,
+                    focusedTextColor = p.ink,
+                    unfocusedTextColor = p.ink
+                )
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        if (tbCookieInput.isNotBlank()) {
+                            vm.saveTeraBoxCookie(tbCookieInput.trim())
+                            tbCookieInput = ""
+                        }
+                    },
+                    enabled = tbCookieInput.isNotBlank(),
+                    modifier = Modifier.weight(1f).height(42.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentOn)
+                ) { Text("Save Cookie", fontWeight = FontWeight.SemiBold) }
+                if (ui.doctor.teraboxCookieSet) {
+                    OutlinedButton(
+                        onClick = { vm.saveTeraBoxCookie("") },
+                        modifier = Modifier.height(42.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, p.border),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = p.inkMuted)
+                    ) { Text("Clear") }
+                }
+            }
+        }
+
         SectionHeader("Engine Diagnostics")
         StudioCard(elevated = true) {
             DoctorRow("App Release", "v${ui.doctor.appVersion}")
             DoctorRow("Embedded Python", ui.doctor.pythonVersion)
             DoctorRow("Telethon MTProto", ui.doctor.telethonVersion)
             DoctorRow("Web Extractor (yt-dlp)", ui.doctor.ytDlpVersion)
+            DoctorRow("TeraBox Cookie", if (ui.doctor.teraboxCookieSet) "Saved" else "Not set")
             DoctorRow("Media Engine", "FFmpegKit 6.1 (MP3 & MP4 Mux)")
             DoctorRow("Output Folder", "Downloads/tmedia/")
         }

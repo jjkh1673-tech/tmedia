@@ -238,7 +238,8 @@ Non-Telegram URLs bypass MTProto startup and pass through a three-stage detector
 1. **Direct binaries & documents (`.pdf`, `.zip`, `.apk`, archives, images)**: Probes headers via `HEAD` with `Range: bytes=0-4095` fallback, decodes RFC 5987 `Content-Disposition` filenames, normalizes Dropbox links to `dl=1`, and writes atomically with live transfer speed.
 2. **Video & audio platforms (`YouTube`, `Facebook`, `Instagram`, `TikTok`, `Vimeo`, raw `.mp4`, `.m3u8`)**: Inspects formats via `yt-dlp`, presents MP4 resolution options (`2160p`, `1080p`, `720p`, `480p`, `360p`) with estimated file sizes or MP3 extraction (`libmp3lame`), and merges adaptive streams automatically when `ffmpeg` is available.
 3. **Webpage media scanner**: Parses `<video>`, `<audio>`, `<source>`, OpenGraph/Twitter stream tags, inline JSON streams, and downloadable document links from arbitrary HTML pages.
-4. **Crash-safe Incomplete Downloads & Byte-Level Resume**: Persists partial downloads (`~/.config/tmedia/incomplete.json` + intact `.part`/staging files) across network drops, Ctrl+C, app restarts, and abrupt power loss—with exact timestamp (`YYYY-MM-DD HH:MM:SS`), downloaded vs. remaining bytes, HTTP `Range` / `yt-dlp --continue` / MTProto chunk resume, automatic presentation in `tmedia --web` / Main Menu / Android UI, and automatic removal upon completion.
+4. **Native TeraBox Share Engine (`terabox`, `1024terabox`, `1024tera`, `terafileshare`, `freeterabox`, etc.)**: Resolves TeraBox share links & multi-file folders directly without `yt-dlp`, maps expired/removed shares (`errno=-3`), supports one-time saved `ndus` cookies (`--terabox-cookie`) for full original resumable file downloads, and falls back to HLS video preview streaming (`--terabox-preview`) when no cookie is configured.
+5. **Crash-safe Incomplete Downloads & Byte-Level Resume**: Persists partial downloads (`~/.config/tmedia/incomplete.json` + intact `.part`/staging files) across network drops, Ctrl+C, app restarts, and abrupt power loss—with exact timestamp (`YYYY-MM-DD HH:MM:SS`), downloaded vs. remaining bytes, HTTP `Range` / `yt-dlp --continue` / MTProto chunk resume, automatic presentation in `tmedia --web` / Main Menu / Android UI, and automatic removal upon completion.
 
 ### Supported Telegram Link Formats
 
@@ -273,6 +274,8 @@ Non-Telegram URLs bypass MTProto startup and pass through a three-stage detector
 | `--resume` | off | Automatically resume all persisted incomplete downloads from exact offset |
 | `--mp4` / `--mp3` | prompt | Non-interactive web format selection |
 | `-q, --quality Q` | prompt / best | Target MP4 height (`2160`, `1080`, `720`, `480`, `360`, `best`) |
+| `--terabox-cookie CK` | saved / prompt | Save & use TeraBox `ndus` cookie for full original downloads |
+| `--terabox-preview` | off | Download TeraBox 30s HLS video preview when no cookie is set |
 | `--no-parallel` | off | Force single-stream Telethon `download_media` |
 | `--overwrite` / `--skip-existing` | prompt | File collision strategy (never auto-renames) |
 | `--api-id`, `--api-hash`, `--phone` | — | Provision Telegram credentials non-interactively |

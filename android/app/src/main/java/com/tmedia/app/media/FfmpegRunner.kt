@@ -18,6 +18,20 @@ object FfmpegRunner {
         }
     }
 
+    fun remuxMp4(inputFile: File, outputFile: File): FfmpegResult {
+        val cmd = "-y -i ${q(inputFile)} -c copy -bsf:a aac_adtstoasc -movflags +faststart ${q(outputFile)}"
+        val session = FFmpegKit.execute(cmd)
+        if (ReturnCode.isSuccess(session.returnCode) && outputFile.exists() && outputFile.length() > 0L) {
+            return FfmpegResult(true, outputFile)
+        }
+        val fb = FFmpegKit.execute("-y -i ${q(inputFile)} -c copy -movflags +faststart ${q(outputFile)}")
+        return if (ReturnCode.isSuccess(fb.returnCode) && outputFile.exists() && outputFile.length() > 0L) {
+            FfmpegResult(true, outputFile)
+        } else {
+            FfmpegResult(false, null, fb.failStackTrace ?: "FFmpeg MP4 remux failed.")
+        }
+    }
+
     fun convertToMp3(inputFile: File, outputFile: File): FfmpegResult {
         val cmd = "-y -i ${q(inputFile)} -vn -c:a libmp3lame -q:a 2 ${q(outputFile)}"
         val session = FFmpegKit.execute(cmd)
