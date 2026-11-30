@@ -118,6 +118,11 @@ case "${1:-configure}" in
             PIP_ROOT_USER_ACTION=ignore \
             "$TM_VENV/bin/python" -m pip install --quiet --no-input \
             --retries 2 --timeout 30 "cryptg>=0.4" >/dev/null 2>&1 || true
+        env TMPDIR="$PIP_DIR" PIP_CACHE_DIR="$PIP_DIR/cache" \
+            PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1 \
+            PIP_ROOT_USER_ACTION=ignore \
+            "$TM_VENV/bin/python" -m pip install --quiet --no-input \
+            --retries 2 --timeout 30 "pycryptodomex>=3.20" >/dev/null 2>&1 || true
         if command -v update-desktop-database >/dev/null 2>&1; then
             update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
         fi

@@ -79,6 +79,17 @@ else
     printf '    Telethon + rich + yt-dlp already present\n'
 fi
 
+if ! "$TM_VENV/bin/python" -c 'import Cryptodome' >/dev/null 2>&1; then
+    printf '    installing fast AES accelerator (pycryptodomex for MEGA.nz)...\n'
+    PIP_ENV=( "PIP_DISABLE_PIP_VERSION_CHECK=1" "PYTHONDONTWRITEBYTECODE=1"
+              "PIP_CACHE_DIR=/tmp/tmedia-upgrade-pip-cache"
+              "PIP_ROOT_USER_ACTION=ignore" )
+    env "${PIP_ENV[@]}" "$TM_VENV/bin/python" -m pip install --quiet --no-input \
+        --disable-pip-version-check --retries 2 --timeout 30 "pycryptodomex>=3.20" >/dev/null 2>&1 \
+        || printf '    [i] pycryptodomex unavailable (using pure-Python pyaes fallback)\n'
+    rm -rf -- /tmp/tmedia-upgrade-pip-cache
+fi
+
 if ! command -v ffmpeg >/dev/null 2>&1 && (( EUID == 0 )) && command -v apt-get >/dev/null 2>&1; then
     printf '    installing optional ffmpeg (for MP3 audio & HD video merge)...\n'
     DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
@@ -147,6 +158,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import http.cookiejar
 import json
@@ -159,6 +171,7 @@ import posixpath
 import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tarfile
@@ -1094,6 +1107,9 @@ def doctor() -> int:
     grid.add_row(Text("TeraBox cookie", style="dim"),
                  Text("configured (saved)" if tb_ck else "not set (optional — --terabox-cookie)",
                       style="green" if tb_ck else "dim"))
+    mega_crypto = _mega_aes_backend_label()
+    grid.add_row(Text("MEGA AES crypto", style="dim"),
+                 Text(mega_crypto, style="green" if "(C)" in mega_crypto else ("yellow" if "pyaes" in mega_crypto else "bold red")))
     grid.add_row(Text("Downloads", style="dim"), Text(downloads, style="white"))
     grid.add_row(Text("Python", style="dim"), Text(platform.python_version() + " on " + platform.system(), style="white"))
     console.print(Panel(grid, title="tmedia --doctor", border_style="cyan", title_align="left"))
@@ -3938,10 +3954,731 @@ async def download_terabox_url(
     return last_status
 
 
+# ---------------------------------------------------------------------------
+# 5e. Native MEGA.nz / MEGA.co.nz Engine (AES-128-CTR + seekable Range resume)
+# ---------------------------------------------------------------------------
+
+MEGA_HOSTS = ("mega.nz", "mega.co.nz")
+_MEGA_API_ENDPOINTS = ("https://g.api.mega.co.nz/cs", "https://eu.api.mega.co.nz/cs")
+
+_MEGA_ERR_MESSAGES = {
+    -2: "Invalid MEGA link or arguments (-2).",
+    -3: "MEGA servers are temporarily congested (-3). Please retry.",
+    -6: "MEGA rate/request limit reached (-6). Try again shortly.",
+    -9: "MEGA file or folder was not found or has been deleted (-9).",
+    -11: "MEGA access denied (-11).",
+    -14: "Invalid MEGA decryption key (-14). Make sure the full link including '#...' was copied.",
+    -16: "MEGA file was removed or blocked (DMCA / Terms, -16).",
+    -17: "MEGA free transfer quota exceeded (-17). Resume later or switch IP/VPN.",
+    -18: "MEGA resource temporarily unavailable (-18). Try again shortly.",
+}
+
+
+def _mega_aes_backend_label() -> str:
+    try:
+        import Cryptodome.Cipher.AES  # noqa: F401
+        return "pycryptodomex (C accelerated)"
+    except Exception:
+        pass
+    try:
+        import Crypto.Cipher.AES  # noqa: F401
+        return "pycryptodome (C accelerated)"
+    except Exception:
+        pass
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher  # noqa: F401
+        return "cryptography (C accelerated)"
+    except Exception:
+        pass
+    try:
+        import pyaes  # noqa: F401
+        return "pyaes (pure-Python fallback — install pycryptodomex for 400+ MB/s)"
+    except Exception:
+        return "missing (pip install pycryptodomex or pyaes)"
+
+
+def _mega_b64_decode(s: str) -> bytes:
+    cleaned = re.sub(r"\s+", "", s or "").replace("-", "+").replace("_", "/")
+    rem = len(cleaned) % 4
+    if rem:
+        cleaned += "=" * (4 - rem)
+    try:
+        return base64.b64decode(cleaned)
+    except Exception as exc:
+        raise TMediaError("Invalid base64 key or payload in MEGA link ({0}).".format(exc))
+
+
+def _mega_aes_ecb_decrypt(key: bytes, data: bytes) -> bytes:
+    if len(data) % 16:
+        data = data + b"\x00" * (16 - (len(data) % 16))
+    try:
+        from Cryptodome.Cipher import AES
+        return AES.new(key, AES.MODE_ECB).decrypt(data)
+    except ImportError:
+        pass
+    try:
+        from Crypto.Cipher import AES
+        return AES.new(key, AES.MODE_ECB).decrypt(data)
+    except ImportError:
+        pass
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        dec = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+        return dec.update(data) + dec.finalize()
+    except ImportError:
+        pass
+    try:
+        import pyaes
+        ecb = pyaes.AESModeOfOperationECB(key)
+        return b"".join(ecb.decrypt(data[i:i + 16]) for i in range(0, len(data), 16))
+    except ImportError as exc:
+        raise TMediaError("No AES library installed to decrypt MEGA link. Install pycryptodomex or pyaes.") from exc
+
+
+def _mega_aes_cbc_decrypt(key: bytes, data: bytes, iv: bytes = b"\x00" * 16) -> bytes:
+    if len(data) % 16:
+        data = data + b"\x00" * (16 - (len(data) % 16))
+    try:
+        from Cryptodome.Cipher import AES
+        return AES.new(key, AES.MODE_CBC, iv).decrypt(data)
+    except ImportError:
+        pass
+    try:
+        from Crypto.Cipher import AES
+        return AES.new(key, AES.MODE_CBC, iv).decrypt(data)
+    except ImportError:
+        pass
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        return dec.update(data) + dec.finalize()
+    except ImportError:
+        pass
+    try:
+        import pyaes
+        cbc = pyaes.AESModeOfOperationCBC(key, iv=iv)
+        return b"".join(cbc.decrypt(data[i:i + 16]) for i in range(0, len(data), 16))
+    except ImportError as exc:
+        raise TMediaError("No AES library installed to decrypt MEGA link. Install pycryptodomex or pyaes.") from exc
+
+
+def _mega_make_ctr_decryptor(key: bytes, iv_prefix: bytes, block_offset: int = 0):
+    """Return a stateful chunk-decrypt callable positioned at 16-byte block `block_offset`."""
+    ctr_bytes = iv_prefix + struct.pack(">Q", block_offset)
+    init_val = int.from_bytes(ctr_bytes, "big")
+    try:
+        from Cryptodome.Cipher import AES
+        from Cryptodome.Util import Counter
+        return AES.new(key, AES.MODE_CTR, counter=Counter.new(128, initial_value=init_val)).decrypt
+    except ImportError:
+        pass
+    try:
+        from Crypto.Cipher import AES
+        from Crypto.Util import Counter
+        return AES.new(key, AES.MODE_CTR, counter=Counter.new(128, initial_value=init_val)).decrypt
+    except ImportError:
+        pass
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        return Cipher(algorithms.AES(key), modes.CTR(ctr_bytes)).decryptor().update
+    except ImportError:
+        pass
+    try:
+        import pyaes
+        aes = pyaes.AESModeOfOperationCTR(key, counter=pyaes.Counter(initial_value=init_val))
+        return aes.decrypt
+    except ImportError as exc:
+        raise TMediaError("No AES library installed to decrypt MEGA file. Install pycryptodomex or pyaes.") from exc
+
+
+def _mega_unpack_file_key(raw_key: bytes) -> tuple:
+    """Return `(aes_key_16, iv_prefix_8, meta_mac_8)` from a 32-byte (or 16-byte) MEGA file key."""
+    if len(raw_key) == 32:
+        a32 = struct.unpack(">8I", raw_key)
+        aes_key = struct.pack(">4I", a32[0] ^ a32[4], a32[1] ^ a32[5], a32[2] ^ a32[6], a32[3] ^ a32[7])
+        iv_prefix = struct.pack(">2I", a32[4], a32[5])
+        meta_mac = struct.pack(">2I", a32[6], a32[7])
+        return aes_key, iv_prefix, meta_mac
+    if len(raw_key) == 16:
+        return raw_key, b"\x00" * 8, b""
+    raise TMediaError("Unexpected MEGA key length ({0} bytes). Copy the full MEGA link.".format(len(raw_key)))
+
+
+def _mega_decrypt_attrs(aes_key: bytes, at_b64: str) -> dict:
+    raw = _mega_b64_decode(at_b64)
+    plain = _mega_aes_cbc_decrypt(aes_key, raw, b"\x00" * 16)
+    if not plain.startswith(b"MEGA"):
+        raise TMediaError("Invalid MEGA decryption key — '#key' in the URL does not match this file.")
+    payload = plain[4:].rstrip(b"\x00").decode("utf-8", errors="replace")
+    try:
+        data = json.loads(payload)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        m = re.search(r'"n"\s*:\s*"([^"]+)"', payload)
+        return {"n": m.group(1)} if m else {}
+
+
+def is_mega_url(raw: str) -> bool:
+    if not raw or "://" not in raw:
+        return False
+    host = (urlparse(raw).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in MEGA_HOSTS)
+
+
+def _mega_parse_url(raw_url: str) -> dict:
+    parsed = urlparse(raw_url)
+    path = parsed.path or ""
+    frag = parsed.fragment or ""
+
+    # Legacy formats: /#!ID!KEY or /#F!FID!FKEY[!NODE]
+    if frag.startswith("F!"):
+        parts = [p for p in frag[2:].split("!") if p]
+        if len(parts) >= 3:
+            return {"kind": "folder_file", "id": parts[0], "key": parts[1], "node_id": parts[2]}
+        if len(parts) >= 2:
+            return {"kind": "folder", "id": parts[0], "key": parts[1], "node_id": None}
+        raise TMediaError("MEGA folder link is missing its decryption key after '!'.")
+
+    if frag.startswith("!"):
+        parts = [p for p in frag[1:].split("!") if p]
+        if len(parts) >= 2:
+            return {"kind": "file", "id": parts[0], "key": parts[1], "node_id": None}
+        raise TMediaError("MEGA file link is missing its decryption key after '!'.")
+
+    m_file = re.match(r"^/(?:file|embed)/([A-Za-z0-9_-]{4,})(?:/([A-Za-z0-9_-]+))?/?$", path)
+    if m_file:
+        key_part = frag.split("/", 1)[0].split("!", 1)[0] or (m_file.group(2) or "")
+        if not key_part:
+            raise TMediaError("MEGA link is missing the '#decryption-key' fragment. Copy the full URL including '#...'.")
+        return {"kind": "file", "id": m_file.group(1), "key": key_part, "node_id": None}
+
+    m_folder = re.match(r"^/folder/([A-Za-z0-9_-]{4,})/?$", path)
+    if m_folder:
+        m_sub = re.match(r"^([A-Za-z0-9_-]+)/file/([A-Za-z0-9_-]{4,})/?$", frag)
+        if m_sub:
+            return {"kind": "folder_file", "id": m_folder.group(1), "key": m_sub.group(1), "node_id": m_sub.group(2)}
+        key_part = frag.split("/", 1)[0]
+        if not key_part:
+            raise TMediaError("MEGA folder link is missing the '#decryption-key' fragment.")
+        return {"kind": "folder", "id": m_folder.group(1), "key": key_part, "node_id": None}
+
+    raise TMediaError("Unrecognized MEGA URL format. Expected https://mega.nz/file/<ID>#<KEY> or /folder/<ID>#<KEY>.")
+
+
+def _mega_format_err(code, fallback: str = "") -> str:
+    try:
+        ci = int(code)
+        if ci in _MEGA_ERR_MESSAGES:
+            return _MEGA_ERR_MESSAGES[ci]
+    except Exception:
+        pass
+    return fallback or "MEGA API error ({0}).".format(code)
+
+
+def _mega_api_post(payload: list, folder_id: Optional[str] = None, timeout: int = 20):
+    body = json.dumps(payload).encode("utf-8")
+    qs = "id=1" + ("&n={0}".format(folder_id) if folder_id else "")
+    last_exc = None
+    for endpoint in _MEGA_API_ENDPOINTS:
+        for attempt in range(3):
+            req = Request(
+                endpoint + "?" + qs,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": _WEB_USER_AGENT,
+                    "Accept": "application/json",
+                    "Connection": "close",
+                },
+                method="POST",
+            )
+            try:
+                with build_opener().open(req, timeout=timeout) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            except HTTPError as exc:
+                last_exc = exc
+                if exc.code == 402:
+                    raise TMediaError(_mega_format_err(-17)) from exc
+                if exc.code in {429, 500, 502, 503, 504} and attempt < 2:
+                    time.sleep(1.0 + attempt)
+                    continue
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(0.5)
+                    continue
+                break
+
+            if isinstance(parsed, int):
+                if parsed == -3 and attempt < 2:
+                    time.sleep(1.0 + attempt)
+                    continue
+                raise TMediaError(_mega_format_err(parsed))
+            if isinstance(parsed, list) and parsed:
+                first = parsed[0]
+                if isinstance(first, int):
+                    if first == -3 and attempt < 2:
+                        time.sleep(1.0 + attempt)
+                        continue
+                    raise TMediaError(_mega_format_err(first))
+                if isinstance(first, dict) and isinstance(first.get("e"), int):
+                    raise TMediaError(_mega_format_err(first["e"]))
+                return first
+            raise TMediaError("Unexpected empty response from MEGA API.")
+    raise TMediaError("Could not contact MEGA servers: {0}".format(humanize_error(last_exc) if last_exc else "network timeout"))
+
+
+def _mega_resolve_sync(raw_url: str) -> dict:
+    spec = _mega_parse_url(raw_url)
+    raw_key = _mega_b64_decode(spec["key"])
+
+    if spec["kind"] == "file":
+        meta = _mega_api_post([{"a": "g", "g": 1, "p": spec["id"], "ssl": 2}])
+        aes_key, iv_prefix, meta_mac = _mega_unpack_file_key(raw_key)
+        attrs = _mega_decrypt_attrs(aes_key, str(meta.get("at") or ""))
+        fname = safe_filename(str(attrs.get("n") or ("mega_" + spec["id"])))
+        size_b = int(meta.get("s") or 0)
+        dl_url = str(meta.get("g") or "")
+        if not dl_url:
+            raise TMediaError("MEGA did not return a download URL for this file (temporary unavailable or quota reached).")
+        return {
+            "kind": "file",
+            "folder_id": None,
+            "files": [{
+                "node_id": spec["id"],
+                "folder_id": None,
+                "filename": fname,
+                "rel_path": fname,
+                "size": size_b,
+                "aes_key": aes_key,
+                "iv_prefix": iv_prefix,
+                "meta_mac": meta_mac,
+                "dl_url": dl_url,
+                "source_url": raw_url,
+            }],
+        }
+
+    # Folder or single node inside folder
+    if len(raw_key) != 16:
+        raise TMediaError("Invalid MEGA folder decryption key length (expected 16 bytes).")
+    tree = _mega_api_post([{"a": "f", "c": 1, "r": 1, "ca": 1}], folder_id=spec["id"])
+    raw_nodes = tree.get("f") or []
+    if not raw_nodes:
+        raise TMediaError("MEGA folder is empty or unavailable.")
+
+    node_map = {}
+    decrypted_meta = {}
+    for nd in raw_nodes:
+        nid = str(nd.get("h") or "")
+        if not nid:
+            continue
+        node_map[nid] = nd
+        k_field = str(nd.get("k") or "")
+        plain_key = None
+        for part in k_field.split("/"):
+            if ":" in part:
+                _, enc_b64 = part.split(":", 1)
+                try:
+                    plain_key = _mega_aes_ecb_decrypt(raw_key, _mega_b64_decode(enc_b64))
+                    break
+                except Exception:
+                    continue
+        if plain_key is None:
+            continue
+        ntype = int(nd.get("t") or 0)
+        try:
+            if ntype == 0:
+                akey, iv_p, mmac = _mega_unpack_file_key(plain_key)
+                attrs = _mega_decrypt_attrs(akey, str(nd.get("a") or ""))
+                decrypted_meta[nid] = {"type": 0, "aes_key": akey, "iv_prefix": iv_p, "meta_mac": mmac, "name": str(attrs.get("n") or nid)}
+            elif ntype == 1:
+                attrs = _mega_decrypt_attrs(plain_key[:16], str(nd.get("a") or ""))
+                decrypted_meta[nid] = {"type": 1, "name": str(attrs.get("n") or nid)}
+        except TMediaError:
+            continue
+
+    def _rel_path(nid: str) -> str:
+        segs = []
+        cur = nid
+        seen = set()
+        while cur and cur in node_map and cur not in seen:
+            seen.add(cur)
+            dm = decrypted_meta.get(cur)
+            if dm and dm.get("name"):
+                segs.append(dm["name"])
+            cur = str(node_map[cur].get("p") or "")
+        return "/".join(reversed(segs))
+
+    files_out = []
+    for nd in raw_nodes:
+        nid = str(nd.get("h") or "")
+        dm = decrypted_meta.get(nid)
+        if not dm or dm["type"] != 0:
+            continue
+        if spec["node_id"] and nid != spec["node_id"]:
+            continue
+        fname = safe_filename(dm["name"])
+        rel = _rel_path(nid) or fname
+        file_url = "https://mega.nz/folder/{0}#{1}/file/{2}".format(spec["id"], spec["key"], nid)
+        files_out.append({
+            "node_id": nid,
+            "folder_id": spec["id"],
+            "filename": fname,
+            "rel_path": rel,
+            "size": int(nd.get("s") or 0),
+            "aes_key": dm["aes_key"],
+            "iv_prefix": dm["iv_prefix"],
+            "meta_mac": dm["meta_mac"],
+            "dl_url": None,
+            "source_url": file_url,
+        })
+
+    if not files_out:
+        if spec["node_id"]:
+            raise TMediaError("Requested file inside MEGA folder was not found or could not be decrypted.")
+        raise TMediaError("No decryptable files found inside this MEGA folder.")
+
+    return {"kind": spec["kind"], "folder_id": spec["id"], "files": files_out}
+
+
+def _mega_mint_node_url_sync(folder_id: str, node_id: str) -> str:
+    meta = _mega_api_post([{"a": "g", "g": 1, "n": node_id, "ssl": 2}], folder_id=folder_id)
+    dl_url = str(meta.get("g") or "")
+    if not dl_url:
+        raise TMediaError("MEGA did not return a download URL for folder item '{0}'.".format(node_id))
+    return dl_url
+
+
+async def _download_mega_file(
+    item: dict,
+    opts: Options,
+    reporter,
+    convert_mp3: bool = False,
+    transcode_height: Optional[int] = None,
+    resume_entry: Optional[dict] = None,
+) -> str:
+    """Stream-download and AES-128-CTR decrypt a MEGA file with 16-byte aligned Range resume."""
+    filename = safe_filename(str((resume_entry or {}).get("filename") or item["filename"]))
+    opts.output.mkdir(parents=True, exist_ok=True)
+    if resume_entry and resume_entry.get("destination"):
+        destination = Path(resume_entry["destination"]).resolve()
+    else:
+        target_name = filename
+        if convert_mp3 and not target_name.lower().endswith(".mp3"):
+            target_name = os.path.splitext(target_name)[0] + ".mp3"
+        elif transcode_height and _url_ext(target_name) != ".mp4":
+            target_name = os.path.splitext(target_name)[0] + ".mp4"
+        destination = (opts.output / target_name).resolve()
+    expected_parent = Path(resume_entry["output_dir"]).resolve() if (resume_entry and resume_entry.get("output_dir")) else opts.output.resolve()
+    if destination.parent != expected_parent:
+        raise TMediaError("Refusing to write outside the download directory (unsafe filename).")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if decide_existing(destination, opts, reporter) == "skip":
+        reporter.say("[!] Skipped: '{0}' already exists in {1}".format(filename, destination.parent), "yellow")
+        return "skipped"
+
+    mode_tag = "mp3" if convert_mp3 else ("{0}p".format(transcode_height) if transcode_height else "file")
+    job_id = (resume_entry or {}).get("id") or _incomplete_job_id("mega_http", destination, mode_tag)
+    existing_rec = resume_entry or _get_incomplete_entry(job_id)
+
+    raw_part = (
+        Path(existing_rec["part_path"])
+        if (existing_rec and existing_rec.get("part_path"))
+        else (destination.parent / (".tmedia-" + job_id + ".part"))
+    )
+    proc_part = destination.parent / (".tmedia-pp-" + job_id + (".mp3" if convert_mp3 else ".mp4"))
+    existing_bytes = raw_part.stat().st_size if raw_part.is_file() else 0
+    total_size = int(item.get("size") or (existing_rec or {}).get("total_bytes") or 0) or None
+
+    dl_url = item.get("dl_url")
+    if not dl_url and item.get("folder_id"):
+        dl_url = await _run_sync(_mega_mint_node_url_sync, item["folder_id"], item["node_id"])
+    if not dl_url:
+        raise TMediaError("MEGA did not provide a download URL for '{0}'.".format(filename))
+
+    if opts.interactive:
+        grid = Table.grid(padding=(0, 2))
+        grid.add_row(Text("Filename", style="dim"), Text(filename, style="bold white"))
+        grid.add_row(Text("Size", style="dim"), Text(human_size(total_size), style="white"))
+        if existing_bytes > 0:
+            aligned_disp = (existing_bytes // 16) * 16
+            grid.add_row(Text("Resuming from", style="dim"), Text(human_size(aligned_disp), style="bold green"))
+        grid.add_row(Text("Decrypt", style="dim"), Text("AES-128-CTR · " + _mega_aes_backend_label(), style="cyan"))
+        grid.add_row(Text("Source", style="dim"), Text(shorten(item["source_url"], 64), style="dim"))
+        grid.add_row(Text("Save to", style="dim"), Text(str(destination), style="cyan"))
+        reporter.info(Panel(grid, title="MEGA File Found", border_style="cyan", title_align="left"))
+
+    base_record = {
+        "id": job_id,
+        "kind": "mega_http",
+        "source_url": item["source_url"],
+        "final_url": dl_url,
+        "title": filename,
+        "filename": filename,
+        "destination": str(destination),
+        "output_dir": str(destination.parent),
+        "part_path": str(raw_part),
+        "mode": mode_tag,
+        "quality_label": mode_tag.upper(),
+        "convert_mp3": bool(convert_mp3),
+        "transcode_height": transcode_height,
+        "content_type": "application/octet-stream",
+        "mega_meta": {"node_id": item["node_id"], "folder_id": item.get("folder_id")},
+        "downloaded_bytes": existing_bytes,
+        "total_bytes": total_size,
+        "started_at": (existing_rec or {}).get("started_at") or _now_local_str(),
+        "updated_at": _now_local_str(),
+        "reason": "Interrupted while decrypting/downloading (power loss / crash / stop)",
+    }
+    _upsert_incomplete(base_record)
+
+    task = reporter.new_file(filename, total_size)
+    if existing_bytes > 0:
+        reporter.update(task, existing_bytes)
+    loop = asyncio.get_running_loop()
+    state_track = {"received": existing_bytes, "total": total_size, "last_flush": time.monotonic()}
+
+    def _set_mega_progress(completed: int, total: Optional[int]) -> None:
+        if total and total > 0:
+            reporter.progress.update(task, total=total, completed=completed)
+        else:
+            reporter.update(task, completed)
+
+    def _stream_mega_sync():
+        cur_bytes = raw_part.stat().st_size if raw_part.is_file() else 0
+        if total_size and cur_bytes == total_size and cur_bytes > 0:
+            state_track["received"] = cur_bytes
+            state_track["total"] = total_size
+            return cur_bytes, total_size
+        if total_size and cur_bytes > total_size:
+            cur_bytes = 0
+
+        aligned_start = (cur_bytes // 16) * 16
+        opener = _make_http_opener()
+        headers = {"User-Agent": _WEB_USER_AGENT, "Accept": "*/*", "Connection": "close"}
+        if aligned_start > 0:
+            headers["Range"] = "bytes={0}-".format(aligned_start)
+        req = Request(dl_url, headers=headers, method="GET")
+
+        try:
+            resp = opener.open(req, timeout=30)
+        except HTTPError as http_exc:
+            if http_exc.code == 509:
+                raise TMediaError(
+                    "MEGA free transfer quota exceeded (HTTP 509) at {0}/{1}. Resume later with 'tmedia --resume' or switch IP/VPN.".format(
+                        human_size(aligned_start), human_size(total_size)
+                    )
+                ) from http_exc
+            if http_exc.code == 416 and aligned_start > 0:
+                cr = http_exc.headers.get("Content-Range") or ""
+                if "/" in cr and cr.rsplit("/", 1)[1].strip().isdigit():
+                    tot_r = int(cr.rsplit("/", 1)[1].strip())
+                    if tot_r == cur_bytes:
+                        return cur_bytes, tot_r
+                aligned_start = 0
+                req = Request(dl_url, headers={"User-Agent": _WEB_USER_AGENT, "Accept": "*/*", "Connection": "close"}, method="GET")
+                resp = opener.open(req, timeout=30)
+            else:
+                raise
+
+        with resp:
+            status = getattr(resp, "status", 200)
+            cr = resp.headers.get("Content-Range") or ""
+            total_hdr = resp.headers.get("Content-Length")
+            content_len = int(total_hdr) if (total_hdr and total_hdr.strip().isdigit()) else None
+
+            if aligned_start > 0 and status == 206:
+                received = aligned_start
+                if "/" in cr and cr.rsplit("/", 1)[1].strip().isdigit():
+                    expected_tot = int(cr.rsplit("/", 1)[1].strip())
+                elif content_len is not None:
+                    expected_tot = aligned_start + content_len
+                else:
+                    expected_tot = total_size
+                flags = os.O_CREAT | os.O_WRONLY
+            else:
+                aligned_start = 0
+                received = 0
+                expected_tot = content_len or total_size
+                flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC
+
+            ctr_decrypt = _mega_make_ctr_decryptor(item["aes_key"], item["iv_prefix"], aligned_start // 16)
+            state_track["received"] = received
+            state_track["total"] = expected_tot
+            base_record["total_bytes"] = expected_tot
+            base_record["downloaded_bytes"] = received
+            base_record["updated_at"] = _now_local_str()
+            _upsert_incomplete(base_record)
+
+            fd = os.open(str(raw_part), flags, 0o600)
+            try:
+                if aligned_start > 0 and status == 206:
+                    os.ftruncate(fd, aligned_start)
+                    os.lseek(fd, aligned_start, os.SEEK_SET)
+                while True:
+                    enc_chunk = resp.read(256 * 1024)
+                    if not enc_chunk:
+                        break
+                    plain_chunk = ctr_decrypt(enc_chunk)
+                    os.write(fd, plain_chunk)
+                    received += len(plain_chunk)
+                    state_track["received"] = received
+                    state_track["total"] = expected_tot
+                    try:
+                        loop.call_soon_threadsafe(_set_mega_progress, received, expected_tot)
+                    except RuntimeError:
+                        pass
+                    now_m = time.monotonic()
+                    if now_m - state_track["last_flush"] >= 1.0:
+                        state_track["last_flush"] = now_m
+                        base_record["downloaded_bytes"] = received
+                        base_record["total_bytes"] = expected_tot
+                        base_record["updated_at"] = _now_local_str()
+                        _upsert_incomplete(base_record)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        return received, expected_tot
+
+    completed_ok = False
+    try:
+        received, expected = await _run_sync(_stream_mega_sync)
+        if not raw_part.exists() or received == 0:
+            raise TMediaError("MEGA returned an empty stream for {0}.".format(filename))
+        if expected and received != expected:
+            raise TMediaError(
+                "Incomplete MEGA download ({0} of {1}). Saved in Incomplete list for exact CTR resume.".format(
+                    human_size(received), human_size(expected)
+                )
+            )
+
+        final_temp = raw_part
+        if convert_mp3 or transcode_height:
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if ffmpeg_bin:
+                reporter.say(
+                    "[*] Converting with ffmpeg ({0})…".format("MP3 audio" if convert_mp3 else "{0}p MP4".format(transcode_height)),
+                    "dim cyan",
+                )
+                cmd = [ffmpeg_bin, "-y", "-loglevel", "error", "-i", str(raw_part)]
+                if convert_mp3:
+                    cmd += ["-vn", "-c:a", "libmp3lame", "-q:a", "2", str(proc_part)]
+                else:
+                    cmd += [
+                        "-vf", "scale=-2:{0}".format(transcode_height),
+                        "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+                        "-c:a", "aac", "-movflags", "+faststart", str(proc_part),
+                    ]
+                proc = await _run_sync(subprocess.run, cmd, capture_output=True, text=True, check=False)
+                if proc.returncode == 0 and proc_part.exists() and proc_part.stat().st_size > 0:
+                    final_temp = proc_part
+                elif convert_mp3:
+                    raise TMediaError("ffmpeg could not convert this MEGA video to MP3.")
+
+        os.replace(str(final_temp), str(destination))
+        apply_metadata(destination, None)
+        completed_ok = True
+    except BaseException as exc:
+        base_record["downloaded_bytes"] = raw_part.stat().st_size if raw_part.is_file() else state_track["received"]
+        base_record["total_bytes"] = state_track["total"]
+        base_record["updated_at"] = _now_local_str()
+        base_record["reason"] = humanize_error(exc)
+        _upsert_incomplete(base_record)
+        raise
+    finally:
+        if completed_ok:
+            _remove_incomplete(job_id)
+            for p_tmp in (raw_part, proc_part):
+                try:
+                    if p_tmp.exists():
+                        p_tmp.unlink()
+                except OSError:
+                    pass
+        reporter.finish_file(task)
+
+    reporter.say("[+] Saved & decrypted -> {0}  ({1})".format(destination, human_size(destination.stat().st_size)), "bold green")
+    return "downloaded"
+
+
+async def download_mega_url(
+    raw_url: str,
+    opts: Options,
+    reporter,
+    resume_entry: Optional[dict] = None,
+) -> str:
+    """Resolve, decrypt and download single or multi-file MEGA.nz links."""
+    resolved = await _run_sync(_mega_resolve_sync, raw_url)
+    files = resolved["files"]
+
+    if resume_entry and (resume_entry.get("mega_meta") or {}).get("node_id"):
+        want_id = str(resume_entry["mega_meta"]["node_id"])
+        selected = [f for f in files if f["node_id"] == want_id] or [files[0]]
+    elif len(files) > 1 and opts.interactive and not opts.in_batch:
+        grid = Table.grid(padding=(0, 2))
+        grid.add_row(Text("#", style="bold"), Text("FILE / PATH", style="bold"), Text("SIZE", style="bold"))
+        shown = files[:50]
+        for idx, mf in enumerate(shown, 1):
+            grid.add_row(
+                Text("[{0}]".format(idx), style="bold cyan"),
+                Text(shorten(str(mf["rel_path"]), 54), style="white"),
+                Text(human_size(mf["size"]) if mf["size"] else "-", style="dim"),
+            )
+        reporter.info(Panel(grid, title="MEGA Folder ({0} file{1})".format(len(files), "" if len(files) == 1 else "s"), border_style="cyan", title_align="left"))
+        raw_pick = _ask_prompt(reporter, "[bold]Pick file # (e.g. 1, 1-3, or 'all')[/]", default="all" if len(files) <= 5 else "1").strip()
+        if raw_pick.lower() == "all":
+            selected = shown
+        else:
+            idxs = _parse_index_selection(raw_pick, len(shown))
+            selected = [shown[i - 1] for i in idxs] if idxs else [shown[0]]
+    else:
+        selected = [files[0]] if len(files) == 1 else files[:50]
+
+    can_prompt = (not opts.in_batch) and (opts.interactive or sys.stdin.isatty())
+    last_status = "downloaded"
+    for item in selected:
+        fname = item["filename"]
+        is_video = _url_ext(fname) in _VIDEO_EXTS
+        convert_mp3 = bool(resume_entry.get("convert_mp3")) if resume_entry else False
+        transcode_h = resume_entry.get("transcode_height") if resume_entry else None
+
+        if resume_entry is None and is_video and (opts.media_choice or (can_prompt and opts.media_choice is None)):
+            has_ffmpeg = bool(shutil.which("ffmpeg"))
+            fake_info = {
+                "title": os.path.splitext(fname)[0],
+                "extractor_key": "MEGA",
+                "duration": 0,
+                "ext": _url_ext(fname).lstrip(".") or "mp4",
+                "formats": [],
+            }
+            fake_probe = WebProbe(
+                url=item["source_url"],
+                final_url=item["source_url"],
+                content_type="video/mp4",
+                content_length=item["size"] or None,
+                disposition_name=fname,
+                status=200,
+            )
+            _, _, quals = summarize_ytdlp_formats(fake_info, has_ffmpeg=has_ffmpeg, probe=fake_probe)
+            mode, chosen_q = _choose_video_format_and_quality(fake_info, True, True, quals, opts, reporter)
+            convert_mp3 = (mode == "mp3")
+            transcode_h = chosen_q.transcode_height if chosen_q else None
+
+        last_status = await _download_mega_file(
+            item,
+            opts,
+            reporter,
+            convert_mp3=convert_mp3,
+            transcode_height=transcode_h,
+            resume_entry=resume_entry,
+        )
+    return last_status
+
+
 async def web_download_once(raw_url: str, opts: Options, reporter, depth: int = 0) -> str:
     """
     Universal web downloader:
-      0) Native TeraBox / 1024tera / terafileshare share engine (files, folders, MP4/MP3, HLS preview).
+      0) Native TeraBox & MEGA.nz engines (files, folders, decryption, resume).
       1) Probe HTTP HEAD/Range: PDFs, ZIPs, docs & direct files download immediately.
       2) Video/audio/streaming URLs: probe via yt-dlp -> ask MP4 vs MP3 -> select quality -> download.
       3) Arbitrary HTML webpages: scan <video>, <audio>, <source>, og:video, .m3u8, PDF/file links.
@@ -3950,11 +4687,15 @@ async def web_download_once(raw_url: str, opts: Options, reporter, depth: int = 
     reporter.say("[*] Inspecting URL: {0}".format(shorten(url, 70)), "dim")
     if is_terabox_url(url):
         return await download_terabox_url(url, opts, reporter)
+    if is_mega_url(url):
+        return await download_mega_url(url, opts, reporter)
 
     probe = await _run_sync(probe_http_url, url)
 
     if probe is not None and is_terabox_url(probe.final_url):
         return await download_terabox_url(probe.final_url, opts, reporter)
+    if probe is not None and is_mega_url(probe.final_url):
+        return await download_mega_url(probe.final_url, opts, reporter)
 
     if _is_direct_file_probe(probe, url):
         return await download_http_file(probe, opts, reporter, original_url=url)
@@ -4872,6 +5613,9 @@ async def resume_incomplete_entry(entry: dict, opts: Options, reporter, client=N
     try:
         if kind == "terabox_http" or is_terabox_url(url):
             return await download_terabox_url(url, resumed_opts, reporter, resume_entry=entry)
+
+        if kind == "mega_http" or is_mega_url(url):
+            return await download_mega_url(url, resumed_opts, reporter, resume_entry=entry)
 
         if kind == "web_http":
             probe = await _run_sync(probe_http_url, url)

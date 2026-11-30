@@ -28,7 +28,7 @@ $OutDir = (Resolve-Path $OutDir).Path
 
 try {
     Write-Host "[+] Installing build/runtime Python libraries..." -ForegroundColor Cyan
-    python -m pip install --upgrade --quiet pip pyinstaller "Telethon>=1.36,<2" "rich>=13,<15" "yt-dlp" "cryptg>=0.4"
+    python -m pip install --upgrade --quiet pip pyinstaller "Telethon>=1.36,<2" "rich>=13,<15" "yt-dlp" "cryptg>=0.4" "pycryptodomex>=3.20"
 
     Write-Host "[+] Compiling standalone CLI binary (tmedia.exe)..." -ForegroundColor Cyan
     python -m PyInstaller `
@@ -44,6 +44,7 @@ try {
         --collect-submodules yt_dlp `
         --collect-submodules rich `
         --collect-submodules telethon `
+        --collect-submodules Cryptodome `
         --collect-all certifi `
         $SrcPy
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }

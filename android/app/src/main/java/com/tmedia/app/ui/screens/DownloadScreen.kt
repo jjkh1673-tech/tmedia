@@ -725,8 +725,8 @@ private fun HtmlGallerySheetContent(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("Media & Files Found", style = MaterialTheme.typography.titleLarge, color = p.ink)
-                Text("${result.htmlItems.size} item(s) detected on page", style = MaterialTheme.typography.labelMedium, color = p.inkMuted)
+                Text(result.title.ifBlank { "Media & Files Found" }, style = MaterialTheme.typography.titleLarge, color = p.ink)
+                Text("${result.htmlItems.size} item(s) detected", style = MaterialTheme.typography.labelMedium, color = p.inkMuted)
             }
             if (result.htmlItems.size > 1) {
                 Button(
@@ -906,6 +906,7 @@ private fun detectUrlHint(raw: String): String? {
     val s = raw.trim().lowercase()
     if (s.isEmpty()) return null
     if (s.startsWith("tg://") || "t.me/" in s || "telegram.me/" in s || "telegram.dog/" in s) return "Telegram Link"
+    if ("mega.nz/" in s || "mega.co.nz/" in s) return "MEGA Cloud"
     if ("terabox" in s || "1024tera" in s || "terafileshare" in s || "teraboxlink" in s || "freeterabox" in s || "nephobox" in s || "mirrobox" in s || "4funbox" in s || "dubox.com" in s) return "TeraBox Share"
     if ("youtube.com" in s || "youtu.be" in s || "tiktok.com" in s || "instagram.com" in s || "facebook.com" in s || "fb.watch" in s) return "Social Video"
     if (Regex("\\.(pdf|zip|rar|7z|apk|docx?|xlsx?|png|jpe?g)(\\?|$)").containsMatchIn(s)) return "Direct File"

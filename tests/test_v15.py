@@ -1271,4 +1271,226 @@ finally:
     tb_srv.shutdown()
     tb_srv.server_close()
 
-print("\n*** V1.5.0 FULL REGRESSION + UNIVERSAL WEB + TERABOX + INCOMPLETE RESUME PASSED ***")
+# ---------------------------------------------------------------------------
+print("I) Native MEGA.nz / MEGA.co.nz Engine (AES-128-CTR + Folders + Aligned Resume + Android)")
+
+import base64
+import struct
+import pyaes as _pyaes_mod
+
+ok(m.is_mega_url("https://mega.nz/file/Cf5TxCqb#wBOaI8Ht6ftEOsZ0C0PEJQBSEcKIaTxKWMkgj1Ewj7E"),
+   "detects modern mega.nz/file URL")
+ok(m.is_mega_url("https://mega.co.nz/#!Cf5TxCqb!wBOaI8Ht6ftEOsZ0C0PEJQBSEcKIaTxKWMkgj1Ewj7E"),
+   "detects legacy mega.co.nz/#! URL")
+ok(m.is_mega_url("https://mega.nz/folder/AbCd1234#0123456789abcdefABCDEF/file/Node9999"),
+   "detects mega.nz/folder/.../file/... URL")
+
+p_mod = m._mega_parse_url("https://mega.nz/file/Cf5TxCqb#wBOaI8Ht6ftEOsZ0C0PEJQBSEcKIaTxKWMkgj1Ewj7E")
+p_leg = m._mega_parse_url("https://mega.co.nz/#!Cf5TxCqb!wBOaI8Ht6ftEOsZ0C0PEJQBSEcKIaTxKWMkgj1Ewj7E")
+p_fld = m._mega_parse_url("https://mega.nz/folder/FoldId12#FoldKey1234567890ABcdef/file/SubNode1")
+ok(p_mod == {"kind": "file", "id": "Cf5TxCqb", "key": "wBOaI8Ht6ftEOsZ0C0PEJQBSEcKIaTxKWMkgj1Ewj7E", "node_id": None}
+   and p_mod == p_leg, "modern & legacy MEGA file URL parsing match")
+ok(p_fld == {"kind": "folder_file", "id": "FoldId12", "key": "FoldKey1234567890ABcdef", "node_id": "SubNode1"},
+   "MEGA folder sub-file URL parsing exact")
+
+
+def _b64u_enc(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).decode("ascii").rstrip("=")
+
+
+def _aes_ecb_enc(key: bytes, data: bytes) -> bytes:
+    ecb = _pyaes_mod.AESModeOfOperationECB(key)
+    return b"".join(ecb.encrypt(data[i:i + 16]) for i in range(0, len(data), 16))
+
+
+def _aes_cbc_enc(key: bytes, data: bytes) -> bytes:
+    pad = (16 - (len(data) % 16)) % 16
+    raw = data + (b"\x00" * pad)
+    cbc = _pyaes_mod.AESModeOfOperationCBC(key, iv=b"\x00" * 16)
+    return b"".join(cbc.encrypt(raw[i:i + 16]) for i in range(0, len(raw), 16))
+
+
+def _aes_ctr_enc(key: bytes, iv_prefix: bytes, data: bytes) -> bytes:
+    init = int.from_bytes(iv_prefix + b"\x00" * 8, "big")
+    return _pyaes_mod.AESModeOfOperationCTR(key, counter=_pyaes_mod.Counter(initial_value=init)).encrypt(data)
+
+
+MEGA_RAW_KEY = bytes((i * 19 + 7) % 256 for i in range(32))
+MEGA_KEY_B64 = _b64u_enc(MEGA_RAW_KEY)
+MEGA_AES_KEY, MEGA_IV_PREF, _ = m._mega_unpack_file_key(MEGA_RAW_KEY)
+MEGA_PLAIN = bytes((i * 47 + 3) % 256 for i in range(512_345))
+MEGA_ENC = _aes_ctr_enc(MEGA_AES_KEY, MEGA_IV_PREF, MEGA_PLAIN)
+MEGA_AT = _b64u_enc(_aes_cbc_enc(MEGA_AES_KEY, b'MEGA{"n":"PhoenixOSInstaller_test.iso"}'))
+
+# Folder fixture
+FLD_MASTER_KEY = bytes((i * 23 + 11) % 256 for i in range(16))
+FLD_MASTER_B64 = _b64u_enc(FLD_MASTER_KEY)
+FLD_SUB_KEY = bytes((i * 31 + 5) % 256 for i in range(16))
+FLD_FILE2_RAW_KEY = bytes((i * 41 + 9) % 256 for i in range(32))
+FLD_FILE2_AES, FLD_FILE2_IV, _ = m._mega_unpack_file_key(FLD_FILE2_RAW_KEY)
+FLD_FILE2_PLAIN = b"MEGA_FOLDER_ALPHA_" * 1500
+FLD_FILE2_ENC = _aes_ctr_enc(FLD_FILE2_AES, FLD_FILE2_IV, FLD_FILE2_PLAIN)
+
+mega_ranges = []
+mega_drop = {"drop": True, "quota_509": False}
+
+
+class MockMegaHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        cl = int(self.headers.get("Content-Length") or "0")
+        body = json.loads(self.rfile.read(cl).decode("utf-8"))
+        cmd = body[0]
+        if cmd.get("a") == "g" and cmd.get("p") == "MISSING9":
+            out = [-9]
+        elif cmd.get("a") == "g" and cmd.get("p") == "MegaFile1":
+            out = [{"s": len(MEGA_ENC), "at": MEGA_AT, "g": f"{mega_base}/dl/MegaFile1"}]
+        elif cmd.get("a") == "g" and cmd.get("n") == "FldFileNode":
+            out = [{"s": len(FLD_FILE2_ENC), "g": f"{mega_base}/dl/FldFileNode"}]
+        elif cmd.get("a") == "f":
+            out = [{
+                "f": [
+                    {
+                        "h": "RootSub1", "p": "", "t": 1,
+                        "k": "owner:" + _b64u_enc(_aes_ecb_enc(FLD_MASTER_KEY, FLD_SUB_KEY)),
+                        "a": _b64u_enc(_aes_cbc_enc(FLD_SUB_KEY, b'MEGA{"n":"ISO_Folder"}')),
+                    },
+                    {
+                        "h": "FldFileNode", "p": "RootSub1", "t": 0, "s": len(FLD_FILE2_PLAIN),
+                        "k": "owner:" + _b64u_enc(_aes_ecb_enc(FLD_MASTER_KEY, FLD_FILE2_RAW_KEY)),
+                        "a": _b64u_enc(_aes_cbc_enc(FLD_FILE2_AES, b'MEGA{"n":"alpha_item.bin"}')),
+                    },
+                ]
+            }]
+        else:
+            out = [-2]
+        raw_json = json.dumps(out).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw_json)))
+        self.end_headers()
+        self.wfile.write(raw_json)
+
+    def do_GET(self):
+        if mega_drop["quota_509"]:
+            self.send_response(509)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        payload = FLD_FILE2_ENC if self.path.endswith("/FldFileNode") else MEGA_ENC
+        rng = self.headers.get("Range") or ""
+        if rng.startswith("bytes="):
+            mega_ranges.append(rng)
+            s_str = rng[6:].split("-")[0]
+            start = int(s_str or "0")
+            chunk = payload[start:]
+            self.send_response(206)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{len(payload)-1}/{len(payload)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if self.path.endswith("/MegaFile1") and mega_drop["drop"]:
+            mega_drop["drop"] = False
+            # Drop at UNALIGNED offset 123,451 (not a multiple of 16) to test 16-byte CTR seek alignment!
+            self.wfile.write(payload[:123_451])
+            self.wfile.flush()
+            return
+        self.wfile.write(payload)
+
+
+mega_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockMegaHandler)
+mega_base = f"http://127.0.0.1:{mega_srv.server_port}"
+threading.Thread(target=mega_srv.serve_forever, daemon=True).start()
+
+old_mega_endpoints = m._MEGA_API_ENDPOINTS
+m._MEGA_API_ENDPOINTS = (f"{mega_base}/cs",)
+mega_cfg = WORK / "mega-cfg"
+mega_cfg.mkdir(exist_ok=True)
+old_cfg_mega = (m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE)
+m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE = mega_cfg, mega_cfg / "config.json", mega_cfg / "session.session"
+(DOWNLOADS / "PhoenixOSInstaller_test.iso").unlink(missing_ok=True)
+(DOWNLOADS / "alpha_item.bin").unlink(missing_ok=True)
+
+try:
+    # 1. Missing file returns crisp errno -9 error (never yt-dlp Unsupported URL)
+    try:
+        run(m.web_download_once(f"https://mega.nz/file/MISSING9#{MEGA_KEY_B64}", opts(interactive=False), Reporter()))
+        raise AssertionError("expected MEGA -9 error")
+    except m.TMediaError as exc:
+        ok("-9" in str(exc) and "not found" in str(exc).lower(), "deleted MEGA link raises crisp -9 diagnostic")
+
+    # 2. Bad #KEY returns crisp invalid key error
+    bad_key = _b64u_enc(bytes(32))
+    try:
+        run(m.web_download_once(f"https://mega.nz/file/MegaFile1#{bad_key}", opts(interactive=False), Reporter()))
+        raise AssertionError("expected bad MEGA key error")
+    except m.TMediaError as exc:
+        ok("decryption key" in str(exc).lower(), "wrong MEGA #key fails fast with explicit decryption-key error")
+
+    # 3. Single MEGA file: unaligned mid-stream drop at 123,451 bytes -> aligned 16-byte CTR Range resume at 123,440!
+    mega_opts = opts(interactive=False)
+    r_m1 = run(m.process_web_link(f"https://mega.nz/file/MegaFile1#{MEGA_KEY_B64}", mega_opts, Reporter()))
+    ok(r_m1 == "failed", "interrupted MEGA transfer reports failure cleanly")
+    m_inc = m.load_incomplete_items()
+    ok(len(m_inc) == 1 and m_inc[0]["downloaded_bytes"] == 123_451 and m_inc[0]["kind"] == "mega_http",
+       "MEGA crash saved exact unaligned 123,451 bytes & mega_http metadata")
+
+    # Check HTTP 509 quota error preserves incomplete item cleanly with exact quota reason
+    mega_drop["quota_509"] = True
+    res_509 = run(m.resume_incomplete_entry(m_inc[0], mega_opts, Reporter()))
+    m_inc_after_509 = m.load_incomplete_items()
+    ok(res_509 == "failed" and len(m_inc_after_509) == 1
+       and "509" in m_inc_after_509[0]["reason"] and "quota" in m_inc_after_509[0]["reason"].lower(),
+       "MEGA HTTP 509 quota error mapped cleanly and preserved incomplete entry")
+    mega_drop["quota_509"] = False
+
+    run(m.resume_all_incomplete(mega_opts))
+    ok(any(r == "bytes=123440-" for r in mega_ranges), f"MEGA resume re-aligned to 16-byte block 123440 ({mega_ranges})")
+    ok((DOWNLOADS / "PhoenixOSInstaller_test.iso").read_bytes() == MEGA_PLAIN,
+       "resumed & AES-128-CTR decrypted MEGA file is 100% byte-identical across unaligned crash")
+    ok(m.load_incomplete_items() == [], "completed MEGA transfer auto-removed from incomplete.json")
+
+    # 4. MEGA shared folder (subfolder ECB + CBC + CTR file decrypt)
+    r_fld = run(m.web_download_once(f"https://mega.nz/folder/MegaFld1#{FLD_MASTER_B64}", mega_opts, Reporter()))
+    ok(r_fld == "downloaded" and (DOWNLOADS / "alpha_item.bin").read_bytes() == FLD_FILE2_PLAIN,
+       "MEGA folder traversal decrypts subfolder + file key (ECB) + attributes (CBC) + stream (CTR) byte-for-byte")
+
+    # 5. Android tmedia_android.py MEGA parity
+    import tmedia_android as ta3
+    old_and_ep = ta3._MEGA_API_ENDPOINTS
+    ta3._MEGA_API_ENDPOINTS = (f"{mega_base}/cs",)
+    and_mg = WORK / "and-mg"
+    and_mg.mkdir(exist_ok=True)
+    ta3.HOME_DIR = and_mg
+    ta3.CONFIG_DIR = and_mg / ".config" / "tmedia"
+    ta3.CONFIG_FILE = ta3.CONFIG_DIR / "config.json"
+    ta3.SESSION_FILE = ta3.CONFIG_DIR / "session.session"
+    ta3.INCOMPLETE_FILE = ta3.CONFIG_DIR / "incomplete.json"
+    ta3.STAGING_DIR = and_mg / "staging"
+    try:
+        insp_mg = json.loads(ta3.inspect_url(f"https://mega.nz/file/MegaFile1#{MEGA_KEY_B64}", "auto"))
+        ok(insp_mg["ok"] and insp_mg["kind"] == "direct_file" and insp_mg["filename"] == "PhoenixOSInstaller_test.iso"
+           and insp_mg["size_bytes"] == len(MEGA_PLAIN), "Android inspect_url decrypts MEGA filename & exact size")
+        insp_mf = json.loads(ta3.inspect_url(f"https://mega.nz/folder/MegaFld1#{FLD_MASTER_B64}", "auto"))
+        ok(insp_mf["ok"] and insp_mf["kind"] == "direct_file" and insp_mf["filename"] == "alpha_item.bin",
+           "Android inspect_url resolves single-item MEGA folder cleanly")
+        dl_mg = json.loads(ta3.execute_download(f"https://mega.nz/file/MegaFile1#{MEGA_KEY_B64}", "direct_file"))
+        ok(dl_mg["ok"] and Path(dl_mg["file_path"]).read_bytes() == MEGA_PLAIN,
+           "Android execute_download decrypts MEGA AES-128-CTR stream byte-for-byte")
+        ta3.remove_incomplete(dl_mg["job_id"], delete_files=True)
+    finally:
+        ta3._MEGA_API_ENDPOINTS = old_and_ep
+finally:
+    m._MEGA_API_ENDPOINTS = old_mega_endpoints
+    m.CONFIG_DIR, m.CONFIG_FILE, m.SESSION_FILE = old_cfg_mega
+    mega_srv.shutdown()
+    mega_srv.server_close()
+
+print("\n*** V1.5.0 FULL REGRESSION + UNIVERSAL WEB + TERABOX + MEGA + INCOMPLETE RESUME PASSED ***")

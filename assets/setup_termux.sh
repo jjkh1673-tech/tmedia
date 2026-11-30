@@ -58,6 +58,10 @@ if ! env PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
         "$PY" -m pip install --quiet --no-input --disable-pip-version-check "cryptg>=0.4"; then
     printf '    [i] cryptg unavailable on this device (optional accelerator) - continuing\n'
 fi
+if ! env PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
+        "$PY" -m pip install --quiet --no-input --disable-pip-version-check "pycryptodomex>=3.20"; then
+    printf '    [i] pycryptodomex unavailable (pyaes fallback will handle MEGA decryption)\n'
+fi
 if ! command -v ffmpeg >/dev/null 2>&1 && command -v pkg >/dev/null 2>&1; then
     pkg install -y ffmpeg >/dev/null 2>&1 || printf '    [i] ffmpeg optional (install via: pkg install ffmpeg)\n'
 fi

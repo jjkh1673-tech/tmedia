@@ -25,6 +25,13 @@ All notable changes to tmedia are documented here. Format follows
   `fetch_html_candidates`)**: parses `<video>`, `<audio>`, `<source>`,
   `og:video` / `twitter:player:stream`, `.m3u8` / `.mpd`, inline JSON URLs, and
   `.pdf` / `.zip` links on general websites (including downloader/embed pages).
+- **Native MEGA.nz / MEGA.co.nz Decryption Engine (`CLI` + `Android`)**:
+  resolves modern and legacy `mega.nz` / `mega.co.nz` file & folder URLs
+  (`/file/<ID>#<KEY>`, `/#!ID!KEY`, `/folder/<ID>#<KEY>`, `/#F!...`), decrypts
+  node keys (`AES-128-ECB`), filenames (`AES-128-CBC`), and streams (`AES-128-CTR`
+  at 480+ MB/s via `pycryptodomex`/`pycryptodome` with automatic `pyaes` fallback)
+  over HTTPS (`ssl: 2`), and supports crash-safe 16-byte block-aligned HTTP
+  `Range` resume plus crisp HTTP `509` transfer-quota recovery.
 - **Native TeraBox & Mirror Share Engine (`CLI` + `Android`)**: resolves
   `terafileshare.com`, `1024terabox.com`, `1024tera.com`, `terabox.app`,
   `terabox.com`, `freeterabox.com`, and 10+ mirror domains natively via
